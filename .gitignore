@@ -1,0 +1,9 @@
+userspace/pagebench
+userspace/uswap
+userspace/apps
+userspace/*-asan
+userspace/libuswap.so
+userspace/test_emul
+userspace/plugins/*.so
+userspace/uswap-donor@.service
+userspace/results/
