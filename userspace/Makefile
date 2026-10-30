@@ -1,0 +1,72 @@
+DIS    ?= /opt/DIS
+PREFIX ?= /usr/local
+CFLAGS ?= -O2 -g
+ASAN    = -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+
+# SISCI=0 builds uswap and libuswap.so with the tcp transport only.
+SISCI  ?= 1
+ifeq ($(SISCI),1)
+TOOLS   = pagebench uswap
+FABRIC  = fabric.c fabric.h
+ALL_CFLAGS  = $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -I$(DIS)/include -I$(DIS)/include/dis
+ALL_LDFLAGS = $(LDFLAGS) -L$(DIS)/lib64 -Wl,-rpath,$(DIS)/lib64
+LDLIBS     += -lsisci
+else
+TOOLS   = uswap
+ALL_CFLAGS  = $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -DNO_SISCI
+ALL_LDFLAGS = $(LDFLAGS)
+endif
+LDLIBS     += -ldl
+SRC     = $(filter %.c,$(FABRIC)) tcp.c util.c
+
+all: $(TOOLS) libuswap.so
+
+pagebench pagebench-asan: ALL_CFLAGS += -mavx2
+
+uswap uswap-asan: EXTRA = swap.c pin.c prom.c
+uswap uswap-asan: swap.c pin.c prom.c swap.h emul.h
+
+$(TOOLS): %: %.c $(FABRIC) tcp.c util.c transport.h
+	$(CC) $(ALL_CFLAGS) $(ALL_LDFLAGS) $*.c $(EXTRA) $(SRC) $(LDLIBS) -o $@
+
+# Sanitizer builds, for correctness checks only.
+$(TOOLS:=-asan): %-asan: %.c $(FABRIC) tcp.c util.c transport.h
+	$(CC) $(ALL_CFLAGS) $(ASAN) $(ALL_LDFLAGS) $*.c $(EXTRA) $(SRC) $(LDLIBS) -o $@
+
+# Hidden visibility keeps swap.c's globals from interposing on the program's;
+# initial-exec TLS keeps __thread accesses in the SIGBUS handler from malloc.
+libuswap.so: preload.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c transport.h
+	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -ftls-model=initial-exec $(ALL_LDFLAGS) preload.c swap.c pin.c prom.c $(SRC) $(LDLIBS) -o $@
+
+apps: apps.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread $(LDFLAGS) $< -lm -o $@
+
+plugins/xor.so plugins/tee.so: %.so: %.c plugin.h swap.h transport.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -shared -fPIC $< -o $@
+
+# The decoder tests need an x86-64 Linux host, not SISCI.
+test_emul: test_emul.c emul.h
+	$(CC) -O1 -g -Wall -Wextra test_emul.c -o $@
+
+test-emul: test_emul
+	./test_emul
+
+# One Linux machine, no fabric: tcp transport over loopback.
+check: uswap libuswap.so apps plugins/xor.so plugins/tee.so
+	./check.sh
+
+install: $(TOOLS) libuswap.so
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 755 $(TOOLS) $(DESTDIR)$(PREFIX)/bin
+	install -d $(DESTDIR)$(PREFIX)/lib
+	install -m 755 libuswap.so $(DESTDIR)$(PREFIX)/lib
+	install -d $(DESTDIR)$(PREFIX)/include/dswap
+	install -m 644 plugin.h swap.h transport.h $(DESTDIR)$(PREFIX)/include/dswap
+	install -d $(DESTDIR)$(PREFIX)/lib/systemd/system
+	sed 's|@PREFIX@|$(PREFIX)|' uswap-donor@.service.in >uswap-donor@.service
+	install -m 644 uswap-donor@.service $(DESTDIR)$(PREFIX)/lib/systemd/system
+
+clean:
+	rm -f $(TOOLS) $(TOOLS:=-asan) apps libuswap.so plugins/xor.so plugins/tee.so test_emul uswap-donor@.service
+
+.PHONY: all install clean test-emul check
