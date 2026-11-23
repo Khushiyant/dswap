@@ -1,0 +1,16 @@
+# One donor per instance: systemctl enable --now uswap-donor@node8, with
+# options in /etc/uswap/node8.conf, for example
+#	USWAP_DONOR_ARGS="-rn 4 -pages 16384"
+# The donor exits after serving one client; Restart=always brings it back.
+[Unit]
+Description=dSwap donor (%i)
+After=network.target
+
+[Service]
+EnvironmentFile=/etc/uswap/%i.conf
+ExecStart=@PREFIX@/bin/uswap -donor $USWAP_DONOR_ARGS
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
