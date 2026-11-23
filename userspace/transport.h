@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * transport: how the swap core reaches the donor's memory, plus helpers
+ * (util.c) shared by all programs. Point tr at a transport before swap_start.
+ * open returns the connection, passed to the other ops as c; they report a
+ * lost donor rather than exit, so the core or a wrapping plugin can decide.
+ */
+#ifndef TRANSPORT_H
+#define TRANSPORT_H
+
+#include <err.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define PAGE          4096
+#define MAX_BATCH     16
+#define DONOR_TIMEOUT 600 /* seconds */
+#define NSEC_PER_SEC  1000000000ull
+#define IDLE_US       1000 /* spin time before a server thread sleeps */
+#define LOST_MS       1000 /* default for lost_ms */
+
+struct transport {
+	const char *name;
+	/* donor is transport-specific (NTB: node ID). Exits on error. */
+	void *(*open)(const char *donor, unsigned pages);
+	void (*close)(void *c);
+	/*
+	 * Fetches k <= MAX_BATCH pages, returned as k consecutive pages valid
+	 * until the next fetch. Caller holds fetch_lock. NULL: donor lost.
+	 */
+	const uint8_t *(*fetch)(void *c, const uint32_t *pg, unsigned k);
+	/* Writes one evicted page; any thread, no lock. 0, or -1: lost. */
+	int (*put)(void *c, uint32_t pg, const uint8_t *src);
+	/* Make every earlier put visible to later fetches. 0, or -1: lost. */
+	int (*flush)(void *c);
+	/* 1: store appended, ordered before later fetches. 0: declined, caller
+	 * fetches instead. -1: lost. */
+	int (*forward)(void *c, uint32_t pg, unsigned off, unsigned len, uint64_t value);
+	/* The donor's loop: serve client until it is done. */
+	int (*serve)(const char *client, unsigned pages, unsigned timeout_s);
+};
+
+extern const struct transport *tr; /* set before swap_start */
+extern void *tr_conn; /* what tr->open returned */
+extern const struct transport ntb, tcp; /* ntb exists only with SISCI */
+/* A donor silent this long is lost. Set before tr->open. */
+extern unsigned lost_ms;
+extern unsigned donor_idle_us; /* NTB donor spins this long, then sleeps */
+
+const struct transport *transport_find(const char *name); /* NULL if unknown */
+
+uint64_t now_ns(void);
+void warm_up(void);
+void pin(int cpu);
+unsigned parse_uint(const char *opt, const char *s);
+
+uint64_t pattern(uint64_t page, uint64_t word, uint64_t tag);
+void fill(volatile void *dst, uint64_t page, uint64_t tag);
+int verify(const volatile void *src, uint64_t page, uint64_t tag);
+void sort_u64(uint64_t *v, size_t n);
+double pct(const uint64_t *sorted_ns, size_t n, double q);
+void print_cdf(const char *label, const uint64_t *sorted_ns, size_t n);
+
+#endif

@@ -1,0 +1,13 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: userspace
+    steps:
+      - uses: actions/checkout@v5
+      - run: make SISCI=0
+      - run: make SISCI=0 check
+      - run: make test-emul
