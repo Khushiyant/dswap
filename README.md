@@ -1,0 +1,119 @@
+# dSwap
+
+dSwap lets a Linux program use memory on another machine as a tier between
+local DRAM and storage. When the program's working set does not fit in local
+memory, cold pages go to a donor machine over a PCIe fabric instead of to a
+swap device, and come back on a page fault.
+
+PCIe between machines is not cache-coherent. A write to remote memory is
+posted and cheap, but a CPU read stalls until the data comes back, and a page
+fault waits on exactly that read. So by default the client does not read pages
+across the fabric: it asks the donor to write the page into local memory. On
+Dolphin PXH810 adapters that takes about 2 µs per 4 KiB page, where a CPU read
+takes 170 µs.
+
+Programs run unmodified. `libuswap.so`, loaded with `LD_PRELOAD`, places a
+program's large allocations in a region backed by the donor and serves its
+page faults with userfaultfd and SIGBUS. With the same local memory as Linux
+swapping to an NVMe drive, Redis serves 6.2 times as many GETs.
+
+## Requirements
+
+- Two x86-64 nodes running Linux 6.8 or later (for `UFFDIO_MOVE`), connected
+  by Dolphin PCIe adapters with eXpressWare and the SISCI development package.
+- Access to `/dev/SISCI` for the user running the tools.
+- gcc and make. `pagebench` needs AVX2.
+
+Without the adapters, `make SISCI=0` builds a TCP transport. It is useful for
+trying dSwap out, but over 1 GbE it is slower than swapping to an NVMe drive.
+
+## Build
+
+    make
+    sudo make install
+    make SISCI=0 check    # loopback test, no fabric needed
+
+`DIS` points at eXpressWare (default `/opt/DIS`), `PREFIX` sets the install
+prefix (default `/usr/local`) and `DESTDIR` stages for packaging. `make
+install` puts `uswap`, `pagebench`, `libuswap.so`, the plugin headers under
+`include/dswap/` and a systemd unit for the donor under `$PREFIX`.
+
+## Running
+
+Start a donor on one node and the program on the other. `-rn` and
+`USWAP_NODE` name the other side by its SISCI node ID (`/opt/DIS/bin/query`
+shows it), and both sides must agree on the number of pages.
+
+    node8$ uswap -donor -rn 4 -pages 16384
+    node4$ LD_PRELOAD=libuswap.so USWAP_NODE=8 USWAP_PAGES=16384 \
+               USWAP_RESIDENT=4096 redis-server
+
+A donor serves one client and exits. To keep one running, put its options in
+`/etc/uswap/NAME.conf` and enable the unit:
+
+    # /etc/uswap/node8.conf
+    USWAP_DONOR_ARGS="-rn 4 -pages 16384"
+
+    sudo systemctl enable --now uswap-donor@node8
+
+Over TCP the donor takes `-tcp :PORT` and the client sets
+`USWAP_DONOR=host:port`.
+
+If the donor stops answering for `USWAP_LOST_MS` (default 1000), the program
+exits with `uswap: donor lost` rather than hang or use a page it never got
+back.
+
+`uswap -client` runs a synthetic workload against a donor, `pagebench`
+compares the ways SISCI can move a page, and `make apps` builds the test
+workloads. `run.sh` runs any of them on two hosts over SSH; its settings are
+at the top of the script.
+
+## Settings
+
+| Variable | Default | |
+|---|---|---|
+| `USWAP_NODE` | | donor's node ID |
+| `USWAP_DONOR` | | `host:port` of a TCP donor, instead of `USWAP_NODE` |
+| `USWAP_PAGES` | 16384 | region size in pages |
+| `USWAP_RESIDENT` | pages / 4 | pages kept in local memory |
+| `USWAP_FETCH` | `push` | `push` or `dma` |
+| `USWAP_AHEAD` | 1 | largest readahead window |
+| `USWAP_RESERVE` | 16 | free pages the evictor keeps |
+| `USWAP_POLICY` | `ghost` | `ghost` or `fifo` |
+| `USWAP_SIGBUS` | 1 | serve faults by SIGBUS (1) or a handler thread (0) |
+| `USWAP_FORWARD` | `USWAP_SIGBUS` | send plain stores to the donor instead of fetching the page |
+| `USWAP_CPU` | 2 | CPU of the main thread; the evictor runs on the one below |
+| `USWAP_APP_CPUS` | | `rest` lets threads use every CPU but the evictor's |
+| `USWAP_THREADS` | 1 | threads that may make guarded system calls at once |
+| `USWAP_LOST_MS` | 1000 | silence after which the donor counts as lost |
+| `USWAP_MIN` | 1 MiB | smallest `malloc` placed in the region |
+| `USWAP_MMAP_MIN` | 64 KiB | smallest anonymous `mmap` placed in the region |
+| `USWAP_IO_CHUNK` | 64 | pages per piece of a guarded system call |
+| `USWAP_STATS` | | directory for the metrics file |
+| `USWAP_STATS_SEC` | 10 | seconds between metrics writes |
+| `USWAP_PLUGIN` | | plugins to load, `a.so:b.so` |
+
+## Metrics
+
+With `USWAP_STATS=DIR`, each process writes `DIR/uswap-PID.prom` for
+node_exporter's textfile collector: faults, fetches, evictions, forwarded
+stores and resident pages.
+
+## Plugins
+
+A plugin is a shared object that includes `<dswap/plugin.h>` and can
+transform pages on their way to and from the donor, or wrap the transport to
+see every fetch and put. `plugins/xor.c` and `plugins/tee.c` are examples.
+`page_in` and `page_out` run in the SIGBUS handler, so they must not allocate
+or take locks.
+
+## Security
+
+The donor can read and modify every page it holds. Run it only between hosts
+that trust each other. Report vulnerabilities privately through GitHub's
+security advisories.
+
+## License
+
+Apache-2.0. Sign off your commits (`git commit -s`) to certify the
+[Developer Certificate of Origin](https://developercertificate.org/).
