@@ -1,0 +1,83 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0
+# Guest init. The cmdline carries dswap_port=N and dswap_case=ok|kill.
+/bin/busybox mkdir -p /proc /sys /dev /cg /tmp /bin /sbin
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+exec </dev/console >/dev/console 2>&1
+
+for a in $(cat /proc/cmdline); do
+	case $a in
+	dswap_port=*) PORT=${a#*=} ;;
+	dswap_case=*) CASE=${a#*=} ;;
+	esac
+done
+
+done_with() {
+	echo "DSWAP_RESULT $*"
+	poweroff -f
+	sleep 60
+}
+fail() { done_with "FAIL $CASE: $*"; }
+
+ifconfig lo up
+ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
+route add default gw 10.0.2.2
+sleep 1
+
+# zswap would answer swap-out before the device sees it
+[ -e /sys/module/zswap/parameters/enabled ] &&
+	echo 0 > /sys/module/zswap/parameters/enabled
+
+insmod /dswap.ko donor=10.0.2.2 port=$PORT pages=16384 lost_ms=5000 ||
+	fail insmod
+mkswap /dev/dswap0 || fail mkswap
+swapon /dev/dswap0 || fail swapon
+mount -t cgroup2 none /cg || fail cgroup2
+echo +memory > /cg/cgroup.subtree_control
+mkdir /cg/t
+echo 16M > /cg/t/memory.max
+cat /proc/swaps
+
+LOOP=
+[ "$CASE" = kill ] && LOOP=loop
+echo "HOG START"
+sh -c 'echo $$ > /cg/t/cgroup.procs; exec /hog 48 '"$LOOP" &
+HOG=$!
+
+if [ "$CASE" = kill ]; then
+	wait $HOG
+	RC=$?
+	echo "HOG EXIT $RC"
+	[ $RC -ne 0 ] || fail "hog survived the donor"
+	grep -E 'pswp(in|out)' /proc/vmstat
+	swapoff /dev/dswap0
+	echo "swapoff rc=$?"
+	rmmod dswap || fail rmmod
+	done_with "PASS $CASE (hog rc $RC)"
+fi
+
+# ok: wait until the hog has verified, with most of it swapped out
+n=0
+while [ ! -e /tmp/ready ]; do
+	kill -0 $HOG 2>/dev/null || fail "hog died early"
+	sleep 1
+	n=$((n + 1))
+	[ $n -lt 500 ] || fail "hog never got ready"
+done
+echo "HOG READY"
+grep -E 'pswp(in|out)' /proc/vmstat
+grep -E '^(swap|anon|file)' /cg/t/memory.stat | head -3
+# swapoff reads every page back; lift the limit so it can
+echo max > /cg/t/memory.max
+swapoff /dev/dswap0 || fail swapoff
+echo "SWAPOFF OK"
+kill -USR1 $HOG
+wait $HOG
+RC=$?
+[ $RC -eq 0 ] || fail "hog rc $RC"
+rmmod dswap || fail rmmod
+done_with "PASS $CASE"
