@@ -27,10 +27,13 @@
  * or uses stdio, so a SIGBUS handler can fetch.
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -54,6 +57,7 @@ struct tcp_conn {
 	unsigned pending;
 	/* Private, so a reply never lands in the swapped region. */
 	uint8_t *land;
+	int raw; /* from tcp_try_open: raw-mapped, not malloc'd */
 };
 
 static uint64_t msg(unsigned op, unsigned k, unsigned off, uint32_t page)
@@ -179,16 +183,27 @@ static const char *split(char *host, size_t size, const char *addr)
 	return colon ? colon + 1 : addr;
 }
 
+/* Nodelay, and a silent donor or dead link fails a call in about lost_ms. */
+static void tune(int sock)
+{
+	struct timeval tv = { .tv_sec = lost_ms / 1000, .tv_usec = lost_ms % 1000 * 1000 };
+	int one = 1, ms = lost_ms;
+
+	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof(ms));
+}
+
 static void *tcp_open(const char *donor, unsigned pages)
 {
 	char host[256];
 	const char *port = split(host, sizeof(host), donor);
 	struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *ai, *a;
 	uint64_t hello = msg(HELLO, 0, TCP_ABI, pages);
-	struct timeval tv = { .tv_sec = lost_ms / 1000, .tv_usec = lost_ms % 1000 * 1000 };
 	struct tcp_conn *c = calloc(1, sizeof(*c));
 	uint8_t ok;
-	int one = 1, rc, sock = -1, ms = lost_ms;
+	int rc, sock = -1;
 
 	if (!c)
 		err(1, "calloc");
@@ -207,11 +222,7 @@ static void *tcp_open(const char *donor, unsigned pages)
 	freeaddrinfo(ai);
 	if (sock < 0)
 		err(1, "connect %s", donor);
-	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-	/* A silent donor or dead link fails a call in about lost_ms. */
-	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	setsockopt(sock, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof(ms));
+	tune(sock);
 	c->sock = sock;
 	c->land = mmap(NULL, (size_t)MAX_BATCH * PAGE, PROT_READ | PROT_WRITE,
 		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -226,6 +237,76 @@ static void *tcp_open(const char *donor, unsigned pages)
 	return c;
 }
 
+/* A page-aligned block the interposed mmap cannot place in the region. */
+static void *raw_map(size_t n)
+{
+	long r = syscall(SYS_mmap, NULL, n, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	return r < 0 && r > -4096 ? NULL : (void *)r;
+}
+
+/*
+ * Connects to HOST:PORT with a numeric HOST, in about lost_ms. NULL on any
+ * failure; never exits. The state is raw-mapped and no name is resolved, so
+ * a thread may call this while the region is live. Never close the result:
+ * the donor treats EOF as a clean quit.
+ */
+static void *tcp_try_open(const char *donor, unsigned pages)
+{
+	char host[64], *brk;
+	const char *port = split(host, sizeof(host), donor);
+	uint64_t hello = msg(HELLO, 0, TCP_ABI, pages);
+	struct sockaddr_in6 a6 = { .sin6_family = AF_INET6 };
+	struct sockaddr_in a4 = { .sin_family = AF_INET };
+	struct sockaddr *sa = (struct sockaddr *)&a4;
+	socklen_t len = sizeof(a4);
+	struct tcp_conn *c;
+	uint8_t ok;
+	int sock, err_ = 0;
+	long p = strtol(port, &brk, 10);
+	socklen_t el = sizeof(err_);
+
+	if (!*host || *brk || p < 1 || p > 65535)
+		return NULL;
+	if (inet_pton(AF_INET, host, &a4.sin_addr) == 1) {
+		a4.sin_port = htons(p);
+	} else if (inet_pton(AF_INET6, host, &a6.sin6_addr) == 1) {
+		a6.sin6_port = htons(p);
+		sa = (struct sockaddr *)&a6;
+		len = sizeof(a6);
+	} else {
+		return NULL;
+	}
+	sock = socket(sa->sa_family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	if (sock < 0)
+		return NULL;
+	if (connect(sock, sa, len)) {
+		struct pollfd pf = { sock, POLLOUT, 0 };
+
+		if (errno != EINPROGRESS || poll(&pf, 1, lost_ms) != 1 ||
+		    getsockopt(sock, SOL_SOCKET, SO_ERROR, &err_, &el) || err_)
+			goto fail;
+	}
+	fcntl(sock, F_SETFL, fcntl(sock, F_GETFL) & ~O_NONBLOCK);
+	tune(sock);
+	c = raw_map(PAGE);
+	if (!c)
+		goto fail;
+	c->sock = sock;
+	c->raw = 1;
+	c->land = raw_map((size_t)MAX_BATCH * PAGE);
+	c->out = raw_map((size_t)MAX_BATCH * PUT_LEN);
+	if (!c->land || !c->out ||
+	    send_msg(c, &hello, sizeof(hello), NULL, 0) ||
+	    recv_all(sock, &ok, 1, 0) < 0 || !ok)
+		goto fail;
+	return c;
+fail:
+	close(sock);
+	return NULL;
+}
+
 static void tcp_close(void *conn)
 {
 	struct tcp_conn *c = conn;
@@ -233,6 +314,12 @@ static void tcp_close(void *conn)
 
 	send_msg(c, &quit, sizeof(quit), NULL, 0);
 	close(c->sock);
+	if (c->raw) {
+		syscall(SYS_munmap, c->land, (size_t)MAX_BATCH * PAGE);
+		syscall(SYS_munmap, c->out, (size_t)MAX_BATCH * PUT_LEN);
+		syscall(SYS_munmap, c, PAGE);
+		return;
+	}
 	munmap(c->land, (size_t)MAX_BATCH * PAGE);
 	munmap(c->out, (size_t)MAX_BATCH * PUT_LEN);
 	free(c);
@@ -359,6 +446,7 @@ static int tcp_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 const struct transport tcp = {
 	.name = "tcp",
 	.open = tcp_open,
+	.try_open = tcp_try_open,
 	.close = tcp_close,
 	.fetch = tcp_fetch,
 	.put = tcp_put,

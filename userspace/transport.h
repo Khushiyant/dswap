@@ -40,6 +40,14 @@ struct transport {
 	int (*forward)(void *c, uint32_t pg, unsigned off, unsigned len, uint64_t value);
 	/* The donor's loop: serve client until it is done. */
 	int (*serve)(const char *client, unsigned pages, unsigned timeout_s);
+	/*
+	 * Opens another connection to a donor, or returns NULL on any failure
+	 * without exiting. NULL pointer: this transport cannot (NTB: a lost
+	 * side is never reopened). Callable while the client runs, from a
+	 * plugin's thread. Never close the result of a donor that may be live:
+	 * a tcp donor takes EOF as a clean quit.
+	 */
+	void *(*try_open)(const char *donor, unsigned pages);
 };
 
 extern const struct transport *tr; /* set before swap_start */

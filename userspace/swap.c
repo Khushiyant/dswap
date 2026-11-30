@@ -657,7 +657,8 @@ void swap_forward(int on)
 void swap_plugin(const char *path)
 {
 	int (*init)(const struct dswap_host *, struct dswap_hooks *);
-	struct dswap_host host = { DSWAP_ABI, npages, stats_now, fwd_stats_now, transport_find, lost_ms };
+	struct dswap_host host = { DSWAP_ABI, npages, stats_now, fwd_stats_now, transport_find, lost_ms,
+		fetch_lock_acquire, fetch_lock_release };
 	struct dswap_hooks h = { 0 };
 	void *so = dlopen(path, RTLD_NOW);
 

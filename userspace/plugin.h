@@ -28,7 +28,7 @@
 
 #include "swap.h"
 
-#define DSWAP_ABI 2
+#define DSWAP_ABI 3
 
 struct dswap_hooks {
 	/*
@@ -80,6 +80,12 @@ struct dswap_host {
 	/* A transport by name ("ntb" if built in, "tcp"), or NULL. */
 	const struct transport *(*transport)(const char *name);
 	unsigned lost_ms; /* a silent donor is lost after this */
+	/*
+	 * The lock the core holds from tr->fetch until it has mapped the
+	 * pages. Take it around a fetch whose result you copy at once; hold
+	 * it for nothing else, and never touch the region meanwhile.
+	 */
+	void (*fetch_lock)(void), (*fetch_unlock)(void);
 };
 
 /* The one symbol a plugin exports. Returns 0, or nonzero to refuse to run. */
