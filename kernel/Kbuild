@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := dswap.o
+dswap-y := dswap_main.o dswap_tcp.o

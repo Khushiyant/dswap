@@ -107,6 +107,21 @@ see every fetch and put. `plugins/xor.c` and `plugins/tee.c` are examples.
 `page_in` and `page_out` run in the SIGBUS handler, so they must not allocate
 or take locks.
 
+## Kernel module
+
+`kernel/` holds `dswap.ko`, a block device (`/dev/dswap0`) that Linux swaps to,
+backed by a donor's memory over TCP. It speaks the same protocol as `uswap
+-donor -tcp`, so the donor is unchanged.
+
+    make -C kernel
+    sudo insmod kernel/dswap.ko donor=10.0.0.2 port=7600 pages=16384
+    sudo mkswap /dev/dswap0 && sudo swapon /dev/dswap0
+
+`pages` must match the donor's `-pages`; `lost_ms` (default 1000) is how
+long a silent donor is waited for. If the donor is lost the device fails all
+I/O. `kernel/test/run.sh` boots a stock Ubuntu kernel in QEMU, without root
+or KVM, and swaps a 48 MB process to a local donor.
+
 ## Security
 
 The donor can read and modify every page it holds. Run it only between hosts
@@ -115,5 +130,6 @@ security advisories.
 
 ## License
 
-Apache-2.0. Sign off your commits (`git commit -s`) to certify the
+Apache-2.0, except `kernel/`, which is GPL-2.0. Sign off your commits
+(`git commit -s`) to certify the
 [Developer Certificate of Origin](https://developercertificate.org/).
