@@ -63,6 +63,9 @@ If the donor stops answering for `USWAP_LOST_MS` (default 1000), the program
 exits with `uswap: donor lost` rather than hang or use a page it never got
 back.
 
+`uswap -donor -tcp :PORT -bw MBIT` limits a TCP donor to MBIT Mbit/s
+(0 means no limit; an NTB donor ignores it).
+
 `uswap -client` runs a synthetic workload against a donor, `pagebench`
 compares the ways SISCI can move a page, and `make apps` builds the test
 workloads. `run.sh` runs any of them on two hosts over SSH; its settings are

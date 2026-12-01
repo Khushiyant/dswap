@@ -365,6 +365,41 @@ static int tcp_forward(void *conn, uint32_t pg, unsigned off, unsigned len, uint
 	return send_msg(conn, buf, sizeof(buf), NULL, 0) ? -1 : 1;
 }
 
+/*
+ * Token bucket, in pages: refill at -bw, burst max(rate/10, 64).  Debt is
+ * paid by sleeping after the reply, at most 50 ms so the client's lost_ms
+ * never nears.  Debt beyond the cap carries over to the next request.
+ */
+struct bucket {
+	double rate, burst, tokens;	/* pages/ns, pages, pages */
+	uint64_t last;
+};
+
+static void bucket_init(struct bucket *b, unsigned mbit)
+{
+	b->rate = mbit * 1e6 / 8 / PAGE / 1e9;
+	b->burst = b->rate * 1e8 > 64 ? b->rate * 1e8 : 64;
+	b->tokens = b->burst;
+	b->last = now_ns();
+}
+
+static void bucket_pay(struct bucket *b, unsigned pages)
+{
+	uint64_t t = now_ns(), ns;
+
+	b->tokens += (t - b->last) * b->rate;
+	if (b->tokens > b->burst)
+		b->tokens = b->burst;
+	b->last = t;
+	b->tokens -= pages;
+	if (b->tokens >= 0)
+		return;
+	ns = -b->tokens / b->rate;
+	if (ns > 50000000)
+		ns = 50000000;
+	usleep(ns / 1000);
+}
+
 /* Pages are filled as the NTB donor fills its own, for -verify. */
 static int tcp_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 {
@@ -374,6 +409,7 @@ static int tcp_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 	struct timeval tv = { .tv_sec = timeout_s };
 	uint64_t h, applied = 0, start = now_ns();
 	struct rusage ru;
+	struct bucket bk;
 	uint8_t *mem, ok;
 	int ls, fd, one = 1, rc;
 
@@ -401,6 +437,8 @@ static int tcp_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 	close(ls);
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (donor_bw_mbit)
+		bucket_init(&bk, donor_bw_mbit);
 
 	while (recv_or_die(fd, &h, sizeof(h), 1)) {
 		unsigned op = h & 0xff, k = h >> 8 & 0xff, off = h >> 16 & 0xffff;
@@ -421,8 +459,12 @@ static int tcp_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 				iov[i] = (struct iovec){ mem + (size_t)list[i] * PAGE, PAGE };
 			}
 			send_or_die(fd, iov, k);
+			if (donor_bw_mbit)
+				bucket_pay(&bk, k);
 		} else if (op == PUT && pg < pages) {
 			recv_or_die(fd, mem + (size_t)pg * PAGE, PAGE, 0);
+			if (donor_bw_mbit)
+				bucket_pay(&bk, 1);
 		} else if (op == FWD && pg < pages && k <= 8 && off + k <= PAGE) {
 			uint64_t v;
 

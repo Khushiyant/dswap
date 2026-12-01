@@ -55,6 +55,7 @@ extern void *tr_conn; /* what tr->open returned */
 extern const struct transport ntb, tcp; /* ntb exists only with SISCI */
 /* A donor silent this long is lost. Set before tr->open. */
 extern unsigned lost_ms;
+extern unsigned donor_bw_mbit; /* TCP donor limit in Mbit/s; 0 = none */
 extern unsigned donor_idle_us; /* NTB donor spins this long, then sleeps */
 
 const struct transport *transport_find(const char *name); /* NULL if unknown */

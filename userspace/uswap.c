@@ -313,6 +313,7 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage: uswap -donor -rn NODE | -tcp [:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
+		"             [-bw MBIT] (TCP donor only: limit to MBIT Mbit/s, 0 = none; NTB ignores it)\n"
 		"       uswap -client -rn NODE | -tcp HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
 		"             [-ahead N] [-reserve N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
 		"             [-sigbus] [-forward] [-store] [-threads N] [-idle US] [-cdf] [-plugin PATH]...\n"
@@ -352,6 +353,7 @@ int main(int argc, char **argv)
 		{ "stats",    required_argument, NULL, 'm' },
 		{ "stats-sec", required_argument, NULL, 'M' },
 		{ "lost-ms",  required_argument, NULL, 'l' },
+		{ "bw",       required_argument, NULL, 'B' },
 		{ 0 }
 	};
 	enum { NONE, DONOR, CLIENT, LOCAL } role = NONE;
@@ -387,6 +389,9 @@ int main(int argc, char **argv)
 			break;
 		case 'l':
 			lost_ms = parse_uint("-lost-ms", optarg);
+			break;
+		case 'B':
+			donor_bw_mbit = parse_uint("-bw", optarg);
 			break;
 		case 'r':
 #ifdef NO_SISCI

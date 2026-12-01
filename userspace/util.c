@@ -10,6 +10,7 @@
 
 int fetch_dma; /* fetch with the DMA engine, not the donor CPU (ntb only) */
 unsigned donor_idle_us = IDLE_US;
+unsigned donor_bw_mbit;
 unsigned lost_ms = LOST_MS;
 
 const struct transport *transport_find(const char *name)
