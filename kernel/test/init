@@ -1,6 +1,7 @@
 #!/bin/busybox sh
 # SPDX-License-Identifier: GPL-2.0
-# Guest init. The cmdline carries dswap_port=N and dswap_case=ok|kill|rdma.
+# Guest init. The cmdline carries dswap_port=N, dswap_queues=N and dswap_case=
+# ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race.
 /bin/busybox mkdir -p /proc /sys /dev /cg /tmp /bin /sbin
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin:/usr/bin
@@ -13,6 +14,7 @@ for a in $(cat /proc/cmdline); do
 	case $a in
 	dswap_port=*) PORT=${a#*=} ;;
 	dswap_case=*) CASE=${a#*=} ;;
+	dswap_queues=*) QUEUES=${a#*=} ;;
 	esac
 done
 
@@ -28,12 +30,24 @@ ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
 route add default gw 10.0.2.2
 sleep 1
 
-if [ "$CASE" = rdma ]; then
-	# soft-RoCE on eth0; verbs loopback to our own address
+MOD="insmod /dswap.ko donor=10.0.2.2 port=$PORT pages=16384 lost_ms=5000"
+LOOP=
+MOD2=
+case $CASE in
+rdma*)
+	# only the rdma cases load the rdma stack: ok and kill run without it
 	for m in $(cat /rdma/mods); do insmod /rdma/$m.ko || fail "insmod $m"; done
+	# soft-RoCE on eth0; verbs loopback to our own address
 	rdma link add rxe0 type rxe netdev eth0 || fail "rdma link add"
 	rdma link show
 	A=10.0.2.15
+	;;
+esac
+case $CASE in
+kill|rdma-kill|rdma-timeout|rdma-remove) LOOP=loop ;;
+esac
+
+if [ "$CASE" = rdma ]; then
 	rping -s -a $A -v -C 5 &
 	sleep 2
 	rping -c -a $A -v -C 5 || fail "rping client"
@@ -49,8 +63,59 @@ fi
 [ -e /sys/module/zswap/parameters/enabled ] &&
 	echo 0 > /sys/module/zswap/parameters/enabled
 
-insmod /dswap.ko donor=10.0.2.2 port=$PORT pages=16384 lost_ms=5000 ||
-	fail insmod
+start_donor() {
+	: > /tmp/donor.log
+	/bin/uswap-rdma -donor -rdma $A:$PORT -pages 16384 -t 3600 -cpu 0 \
+		> /tmp/donor.log 2>&1 &
+	DONOR=$!
+	n=0
+	until grep -q listening /tmp/donor.log; do
+		kill -0 $DONOR 2>/dev/null || { cat /tmp/donor.log; fail "donor died"; }
+		sleep 1
+		n=$((n + 1))
+		[ $n -lt 60 ] || fail "donor never listened"
+	done
+}
+
+case $CASE in
+rdma-*)
+	# The donor lives in the guest. Start it before any memory pressure: it
+	# registers (pins) its region, so reclaim cannot touch it.
+	start_donor
+	# dswap.ko waits for the transport; dswap_rdma.ko then makes the device
+	MOD="insmod /dswap.ko transport=rdma donor=$A port=$PORT pages=16384 lost_ms=5000 queues=${QUEUES:-0}"
+	MOD2="insmod /dswap_rdma.ko"
+	;;
+esac
+$MOD || { dmesg | grep dswap; fail insmod; }
+[ -z "$MOD2" ] || $MOD2 || { dmesg | grep dswap; fail "insmod dswap_rdma"; }
+if [ "$CASE" = rdma-race ]; then
+	# The device is idle (no swap): rmmod dswap_rdma against the device's
+	# removal, in each order and at once. Neither may oops or hang. The
+	# donor's verbs fds would hold the delete, so it is killed meanwhile.
+	for i in 1 2 3; do
+		case $i in
+		1) rdma link delete rxe0 & DEL=$!; rmmod dswap_rdma & RM=$! ;;
+		2) rmmod dswap_rdma & RM=$!; rdma link delete rxe0 & DEL=$! ;;
+		3) { rdma link delete rxe0 & } ; DEL=$!; sleep 0; rmmod dswap_rdma & RM=$! ;;
+		esac
+		wait $RM || fail "race $i: rmmod dswap_rdma"
+		sleep 1
+		kill $DONOR 2>/dev/null
+		wait $DEL || fail "race $i: rdma link delete"
+		echo "case rdma-race: turn $i done"
+		[ $i -lt 3 ] || break
+		rdma link add rxe0 type rxe netdev eth0 || fail "rdma link add"
+		start_donor
+		insmod /dswap_rdma.ko || fail "race $i: insmod dswap_rdma"
+	done
+	dmesg | grep dswap
+	rmmod dswap || fail "rmmod dswap"
+	rmmod rdma_rxe || fail "rmmod rdma_rxe"
+	done_with "PASS $CASE"
+fi
+dmesg | grep dswap
+echo "SCHEDULER $(cat /sys/block/dswap0/queue/scheduler)"
 mkswap /dev/dswap0 || fail mkswap
 swapon /dev/dswap0 || fail swapon
 mount -t cgroup2 none /cg || fail cgroup2
@@ -59,13 +124,62 @@ mkdir /cg/t
 echo 16M > /cg/t/memory.max
 cat /proc/swaps
 
-LOOP=
-[ "$CASE" = kill ] && LOOP=loop
+vm() { awk -v k=$1 '$1 == k { print $2 }' /proc/vmstat; }
+RA0=$(vm swap_ra)
+IN0=$(vm pswpin)
 echo "HOG START"
 sh -c 'echo $$ > /cg/t/cgroup.procs; exec /hog 48 '"$LOOP" &
 HOG=$!
 
-if [ "$CASE" = kill ]; then
+case $CASE in
+kill|rdma-kill|rdma-timeout|rdma-remove)
+	if [ "$CASE" != kill ]; then
+		# the hog is verifying in a loop: now take the donor away
+		until [ -e /tmp/loop ]; do
+			kill -0 $HOG 2>/dev/null || break
+			sleep 1
+		done
+		sleep 2
+	fi
+	if [ "$CASE" = rdma-kill ]; then
+		kill $DONOR
+		echo "case rdma-kill: donor killed"
+	elif [ "$CASE" = rdma-timeout ]; then
+		# A 1 ms timeout makes any request in flight overdue, as if the
+		# donor had gone silent (rxe loops back to itself, so nothing
+		# can be dropped on the wire). The timeout must fail the device.
+		echo 1 > /sys/block/dswap0/queue/io_timeout
+		n=0
+		until dmesg | grep -q "request timed out"; do
+			sleep 1
+			n=$((n + 1))
+			[ $n -lt 60 ] || fail "no request timed out"
+		done
+		echo "case rdma-timeout: timed out"
+		# the kill that the timeout queued must have run, and said so
+		n=0
+		until dmesg | grep -q "QPs to the error state (attempt"; do
+			sleep 1
+			n=$((n + 1))
+			[ $n -lt 10 ] || fail "the timeout did not run the kill"
+		done
+	elif [ "$CASE" = rdma-remove ]; then
+		# The donor stays up, so the removal is the only loss. Its own
+		# verbs fds may keep the delete waiting: it is killed after the
+		# kernel client has let the device go.
+		rdma link delete rxe0 &
+		DEL=$!
+		n=0
+		until dmesg | grep -q "device removed"; do
+			sleep 1
+			n=$((n + 1))
+			[ $n -lt 60 ] || fail "no device removal seen"
+		done
+		echo "case rdma-remove: device removed"
+		kill $DONOR 2>/dev/null
+		wait $DEL || fail "rdma link delete"
+		echo "rdma link delete done"
+	fi
 	wait $HOG
 	RC=$?
 	echo "HOG EXIT $RC"
@@ -73,9 +187,18 @@ if [ "$CASE" = kill ]; then
 	grep -E 'pswp(in|out)' /proc/vmstat
 	swapoff /dev/dswap0
 	echo "swapoff rc=$?"
-	rmmod dswap || fail rmmod
+	echo "rmmod at $(cut -d' ' -f1 /proc/uptime) s"
+	dmesg | grep dswap
+	case $CASE in
+	rdma-*) rmmod dswap_rdma dswap || fail "rmmod dswap_rdma dswap" ;;
+	*) rmmod dswap || fail rmmod ;;
+	esac
+	echo "rmmod done at $(cut -d' ' -f1 /proc/uptime) s"
+	[ "$CASE" = rdma-remove ] && { rmmod rdma_rxe || fail "rmmod rdma_rxe"; }
+	[ "$CASE" = rdma-kill ] && cat /tmp/donor.log
 	done_with "PASS $CASE (hog rc $RC)"
-fi
+	;;
+esac
 
 # ok: wait until the hog has verified, with most of it swapped out
 n=0
@@ -86,6 +209,9 @@ while [ ! -e /tmp/ready ]; do
 	[ $n -lt 500 ] || fail "hog never got ready"
 done
 echo "HOG READY"
+RA1=$(vm swap_ra)
+IN1=$(vm pswpin)
+echo "SWAP_RA $RA0 -> $RA1, pswpin $IN0 -> $IN1"
 grep -E 'pswp(in|out)' /proc/vmstat
 grep -E '^(swap|anon|file)' /cg/t/memory.stat | head -3
 # swapoff reads every page back; lift the limit so it can
@@ -96,5 +222,9 @@ kill -USR1 $HOG
 wait $HOG
 RC=$?
 [ $RC -eq 0 ] || fail "hog rc $RC"
-rmmod dswap || fail rmmod
+case $CASE in
+rdma-*) rmmod dswap_rdma dswap || fail "rmmod dswap_rdma dswap" ;;
+*) rmmod dswap || fail rmmod ;;
+esac
+case $CASE in rdma-*) cat /tmp/donor.log ;; esac
 done_with "PASS $CASE"

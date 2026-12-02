@@ -74,6 +74,7 @@ int main(int argc, char **argv)
 			bad(p, w, mem[p * WORDS + w]);
 	}
 	if (loop) {
+		close(open("/tmp/loop", O_CREAT | O_WRONLY, 0600));
 		printf("HOG LOOP\n");
 		fflush(stdout);
 		for (;;)

@@ -6,6 +6,7 @@
 #include <linux/err.h>
 #include <linux/in.h>
 #include <linux/inet.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/tcp.h>
 #include <linux/uio.h>
@@ -60,12 +61,11 @@ static void tcp_close(void *conn)
 	kfree(c);
 }
 
-static void *tcp_open(const char *donor, u16 port, u32 pages,
-		      unsigned int lost_ms)
+static void *tcp_open(struct dswap_dev *d, struct dswap_params *p)
 {
 	struct sockaddr_in a = { .sin_family = AF_INET,
-				 .sin_port = htons(port) };
-	__le64 hello = msg(OP_HELLO, 0, TCP_ABI, pages);
+				 .sin_port = htons(p->port) };
+	__le64 hello = msg(OP_HELLO, 0, TCP_ABI, p->pages);
 	struct kvec kv = { &hello, sizeof(hello) };
 	struct kvec rkv;
 	struct msghdr m = {};
@@ -74,7 +74,7 @@ static void *tcp_open(const char *donor, u16 port, u32 pages,
 	u8 ok;
 	int r;
 
-	if (!in4_pton(donor, -1, (u8 *)&a.sin_addr, -1, NULL))
+	if (!in4_pton(p->donor, -1, (u8 *)&a.sin_addr, -1, NULL))
 		return ERR_PTR(-EINVAL);
 	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
@@ -87,10 +87,10 @@ static void *tcp_open(const char *donor, u16 port, u32 pages,
 	}
 	sk = c->sock->sk;
 	/* A silent donor or dead link fails a call in about lost_ms. */
-	sk->sk_rcvtimeo = msecs_to_jiffies(lost_ms);
-	sk->sk_sndtimeo = msecs_to_jiffies(lost_ms);
+	sk->sk_rcvtimeo = msecs_to_jiffies(p->lost_ms);
+	sk->sk_sndtimeo = msecs_to_jiffies(p->lost_ms);
 	tcp_sock_set_nodelay(sk);
-	tcp_sock_set_user_timeout(sk, lost_ms);
+	tcp_sock_set_user_timeout(sk, p->lost_ms);
 	/* Swap I/O must not recurse into reclaim; it may use the reserves. */
 	sk->sk_allocation = GFP_NOIO;
 	sk_set_memalloc(sk);
@@ -158,6 +158,8 @@ static int tcp_put(void *conn, u32 pg, const struct bio_vec *bv)
 }
 
 const struct dswap_tr_ops dswap_tcp_ops = {
+	.name = "tcp",
+	.owner = THIS_MODULE,
 	.open = tcp_open,
 	.close = tcp_close,
 	.get = tcp_get,

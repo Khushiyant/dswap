@@ -1,3 +1,20 @@
 # SPDX-License-Identifier: GPL-2.0
-obj-m := dswap.o
+# dswap.ko is the core and the TCP transport, and needs nothing but the
+# kernel. dswap_rdma.ko is the RDMA transport and needs ib_core and rdma_cm;
+# it registers with dswap.ko, so load dswap.ko first.
+#
+# OFED=DIR (see the Makefile) builds dswap_rdma.o against MLNX_OFED's rdma
+# stack, whose compat headers shadow the kernel's, as OFED's own modules are
+# built. Only that object is affected.
+obj-m := dswap.o dswap_rdma.o
 dswap-y := dswap_main.o dswap_tcp.o
+ifneq ($(OFED),)
+# NOSTDINC_FLAGS, not ccflags: it comes before the kernel's own -I paths, so
+# the compat headers win. autoconf.h is generated, so it is in the build
+# tree; the others are in the source tree.
+$(obj)/dswap_rdma.o: NOSTDINC_FLAGS += \
+	-include $(objtree)/include/generated/autoconf.h \
+	-include $(srctree)/include/linux/kconfig.h \
+	-include $(OFED)/include/linux/compat-2.6.h \
+	-I$(OFED)/include -I$(OFED)/include/uapi
+endif

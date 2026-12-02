@@ -122,17 +122,38 @@ or take locks, and may run on several threads at once, one per fetch slot.
 ## Kernel module
 
 `kernel/` holds `dswap.ko`, a block device (`/dev/dswap0`) that Linux swaps to,
-backed by a donor's memory over TCP. It speaks the same protocol as `uswap
--donor -tcp`, so the donor is unchanged.
+backed by a donor's memory over TCP or RDMA. It speaks the same protocol as
+`uswap -donor -tcp` and `-rdma`, so the donor is unchanged.
 
     make -C kernel
     sudo insmod kernel/dswap.ko donor=10.0.0.2 port=7600 pages=16384
     sudo mkswap /dev/dswap0 && sudo swapon /dev/dswap0
 
 `pages` must match the donor's `-pages`; `lost_ms` (default 1000) is how
-long a silent donor is waited for. If the donor is lost the device fails all
-I/O. `kernel/test/run.sh` boots a stock Ubuntu kernel in QEMU, without root
-or KVM, and swaps a 48 MB process to a local donor.
+long a silent donor is waited for. Over TCP that is per call. Over RDMA it is
+per request, counted from when blk-mq starts the request, so time spent queued
+behind other I/O counts too. If the donor is lost the device fails all I/O.
+
+`dswap.ko` is the core and the TCP transport and needs nothing but the kernel.
+`transport=rdma` connects to a `uswap -donor -rdma [ADDR:]PORT` donor and
+swaps with one-sided RDMA reads and writes, over one connection per hardware
+queue (`queues=N`, default one per CPU, at most 8). It is a second module,
+`dswap_rdma.ko`, which needs `ib_core` and `rdma_cm`. Load `dswap.ko` first;
+the device appears when `dswap_rdma.ko` loads:
+
+    sudo insmod kernel/dswap.ko transport=rdma donor=10.0.0.2 port=7600 pages=16384
+    sudo insmod kernel/dswap_rdma.ko
+
+(Use `modprobe` where the modules are installed; `insmod` needs the rdma
+modules loaded first.) `rmmod dswap_rdma` removes the device, once no swap is
+on it. If the RDMA device goes away under it (`rdma link delete`, a provider
+unload) the device fails all I/O and lets go of the RDMA device.
+`make -C kernel OFED=/usr/src/ofa_kernel/default` builds `dswap_rdma.ko`
+against MLNX_OFED.
+
+`kernel/test/run.sh` boots a stock Ubuntu kernel in QEMU, without root or
+KVM, and swaps a 48 MB process to a local donor; the `rdma-*` cases do the
+same over soft-RoCE.
 
 ## Security
 
