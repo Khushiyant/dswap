@@ -630,7 +630,7 @@ static int rd_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 	struct rusage ru;
 	uint64_t start = now_ns();
 	size_t len = (size_t)pages * PAGE;
-	int n = 0, e = 0;
+	int n = 0, e = 0, removed = 0;
 
 	if (!ch)
 		err(1, "rdma_create_event_channel");
@@ -672,12 +672,15 @@ static int rd_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 	fflush(stdout);
 
 	pf = (struct pollfd){ .fd = ch->fd, .events = POLLIN };
-	while (!d.any || d.open) {
+	for (;;) {
 		struct rdma_cm_event *ev;
 		enum rdma_cm_event_type type;
 		struct rdma_cm_id *id;
 		int r, ours;
 
+		/* The device is gone and so is every connection on it, or all are done. */
+		if ((removed || d.any) && !d.open)
+			break;
 		/* Only the first connection is timed; after that, wait for the end. */
 		do
 			r = poll(&pf, 1, d.any ? -1 : (int)(timeout_s * 1000));
@@ -690,8 +693,31 @@ static int rd_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 			err(1, "rdma_get_cm_event");
 		type = ev->event;
 		id = ev->id;
-		ours = type == RDMA_CM_EVENT_CONNECT_REQUEST ? accept_one(&d, ev) : 0;
+		ours = 0;
+		if (type == RDMA_CM_EVENT_CONNECT_REQUEST) {
+			if (removed) /* its device is going: no QP can be made on it */
+				reject(ev, BAD_DEVICE, d.pages);
+			else
+				ours = accept_one(&d, ev);
+		}
 		rdma_ack_cm_event(ev);
+		if (type == RDMA_CM_EVENT_DEVICE_REMOVAL) {
+			if (!removed)
+				warnx("the RDMA device was removed: releasing everything and exiting");
+			removed = 1;
+		}
+		if (id == lid) {
+			/*
+			 * Only a removal may reach the listening id (a connection's events
+			 * come on its own id). It must be destroyed now, or the kernel waits
+			 * for it before it can finish removing the device.
+			 */
+			if (type != RDMA_CM_EVENT_DEVICE_REMOVAL)
+				errx(1, "unexpected %s on the listening id", rdma_event_str(type));
+			rdma_destroy_id(lid);
+			lid = NULL;
+			continue;
+		}
 		if (type == RDMA_CM_EVENT_ESTABLISHED || (type == RDMA_CM_EVENT_CONNECT_REQUEST && ours))
 			continue;
 		/* A reject, a disconnect or any failure: the connection is over. */
@@ -709,8 +735,13 @@ static int rd_serve(const char *listen_on, unsigned pages, unsigned timeout_s)
 	free(d.dev);
 	if (devs)
 		rdma_free_devices(devs);
-	rdma_destroy_id(lid);
+	if (lid)
+		rdma_destroy_id(lid);
 	rdma_destroy_event_channel(ch);
+	if (removed) {
+		warnx("donor: exiting: the RDMA device was removed");
+		return 1;
+	}
 	getrusage(RUSAGE_SELF, &ru);
 	printf("donor: clean shutdown, %.2f s CPU in %.2f s\n",
 	       ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 +

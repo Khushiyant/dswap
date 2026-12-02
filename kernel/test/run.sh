@@ -157,9 +157,7 @@ run_case() {
 	[ -n "$donor" ] && kill $donor 2>/dev/null
 	local res bad
 	res=$(grep -a "DSWAP_RESULT" "$log" | tr -d '\r' | tail -1)
-	# (a "traps:" line is a user process crashing, not the kernel)
-	bad=$(grep -aE "Oops|BUG:|WARNING:|Call Trace|Kernel panic|general protection|blocked for more than|soft lockup|self-detected stall" "$log" |
-	      grep -av "traps: ")
+	bad=$(grep -aE "Oops|BUG:|WARNING:|Call Trace|Kernel panic|general protection|blocked for more than|soft lockup|self-detected stall" "$log")
 	if [ -n "$bad" ]; then
 		echo "case $c: FAIL (kernel complained)"; echo "$bad" | head
 		return 1

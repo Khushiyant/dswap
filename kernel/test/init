@@ -94,8 +94,8 @@ $MOD || { dmesg | grep dswap; fail insmod; }
 [ -z "$MOD2" ] || $MOD2 || { dmesg | grep dswap; fail "insmod dswap_rdma"; }
 if [ "$CASE" = rdma-race ]; then
 	# The device is idle (no swap): rmmod dswap_rdma against the device's
-	# removal, in each order and at once. Neither may oops or hang. The
-	# donor's verbs fds would hold the delete, so it is killed meanwhile.
+	# removal, in each order and at once. Neither may oops or hang, and the
+	# donor must not outlive its device.
 	for i in 1 2 3; do
 		case $i in
 		1) rdma link delete rxe0 & DEL=$!; rmmod dswap_rdma & RM=$! ;;
@@ -103,9 +103,13 @@ if [ "$CASE" = rdma-race ]; then
 		3) { rdma link delete rxe0 & } ; DEL=$!; sleep 0; rmmod dswap_rdma & RM=$! ;;
 		esac
 		wait $RM || fail "race $i: rmmod dswap_rdma"
-		sleep 1
-		kill $DONOR 2>/dev/null
 		wait $DEL || fail "race $i: rdma link delete"
+		n=0
+		while kill -0 $DONOR 2>/dev/null; do
+			sleep 1
+			n=$((n + 1))
+			[ $n -lt 20 ] || fail "race $i: the donor outlived its device"
+		done
 		echo "case rdma-race: turn $i done"
 		[ $i -lt 3 ] || break
 		rdma link add rxe0 type rxe netdev eth0 || fail "rdma link add"
@@ -168,8 +172,8 @@ kill|rdma-kill|rdma-timeout|rdma-remove)
 		done
 	elif [ "$CASE" = rdma-remove ]; then
 		# The donor stays up, so the removal is the only loss. Its own
-		# verbs fds may keep the delete waiting: it is killed after the
-		# kernel client has let the device go.
+		# verbs fds keep the delete waiting until it has let go too: it
+		# must notice the removal and exit by itself.
 		rdma link delete rxe0 &
 		DEL=$!
 		n=0
@@ -179,9 +183,15 @@ kill|rdma-kill|rdma-timeout|rdma-remove)
 			[ $n -lt 60 ] || fail "no device removal seen"
 		done
 		echo "case rdma-remove: device removed"
-		kill $DONOR 2>/dev/null
 		wait $DEL || fail "rdma link delete"
 		echo "rdma link delete done"
+		wait $DONOR
+		DRC=$?
+		cat /tmp/donor.log
+		[ $DRC -ne 0 ] && [ $DRC -lt 128 ] ||
+			fail "the donor exit status was $DRC, not a clean error"
+		grep -q "device was removed" /tmp/donor.log ||
+			fail "the donor did not say the device was removed"
 	fi
 	wait $HOG
 	RC=$?
