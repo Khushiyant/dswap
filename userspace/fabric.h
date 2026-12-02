@@ -21,12 +21,13 @@
 #ifndef FABRIC_H
 #define FABRIC_H
 
+#include "ntbid.h"
 #include "sisci_api.h"
 #include "transport.h"
 
 #define ADAPTER       0
-#define DONOR_SEG     0xd5a00001u
-#define CLIENT_SEG    0xd5a00002u
+/* Bumped when the layout of either segment changes. */
+#define FABRIC_ABI    1
 /* One forwarded store: the low len bytes of value go to byte off of page. */
 struct log_ent {
 	uint32_t seq; /* index + 1, to catch a broken ordering */
@@ -53,6 +54,8 @@ _Static_assert(MAX_BATCH <= REQ_K_MASK, "k does not fit the request word");
 
 /* One cache line per field, so a write never disturbs a poll of another. */
 struct ctrl {
+	volatile uint64_t abi;   /* client: donor's FABRIC_ABI, before ready */
+	char padabi[56];
 	volatile uint64_t req;   /* donor: request, see REQ_* */
 	char pad0[56];
 	volatile uint64_t quit;  /* donor: client is done */
@@ -135,8 +138,9 @@ static inline volatile uint8_t *landing(unsigned slot)
 	return fab.land + (size_t)PAGE * slot;
 }
 
-int run_donor(unsigned client_node, unsigned pages, unsigned timeout_s);
-void fabric_open(unsigned donor_node, unsigned pages);
+int run_donor(unsigned client_node, unsigned inst, unsigned pages,
+	      unsigned timeout_s);
+void fabric_open(unsigned donor_node, unsigned inst, unsigned pages);
 void fabric_close(void);
 
 /* Return 0, or -1 if the donor is lost (error, or no answer in lost_ms). */

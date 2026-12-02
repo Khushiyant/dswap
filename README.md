@@ -48,7 +48,10 @@ shows it), and both sides must agree on the number of pages.
     node4$ LD_PRELOAD=libuswap.so USWAP_NODE=8 USWAP_PAGES=16384 \
                USWAP_RESIDENT=4096 redis-server
 
-A donor serves one client and exits. To keep one running, put its options in
+A donor serves one client and exits. A host can run several donors, or
+several clients, at once: add an instance number, `-rn 4:1` on the donor and
+`USWAP_NODE=8:1` on the client (0 to 127, default 0). Each donor/client pair
+uses its own instance on both hosts. To keep one running, put its options in
 `/etc/uswap/NAME.conf` and enable the unit:
 
     # /etc/uswap/node8.conf

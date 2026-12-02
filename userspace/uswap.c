@@ -312,9 +312,9 @@ static int workload(int local, unsigned ops, unsigned writes, int seq, int check
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: uswap -donor -rn NODE | -tcp [:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
+		"usage: uswap -donor -rn NODE[:INST] | -tcp [:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
 		"             [-bw MBIT] (TCP donor only: limit to MBIT Mbit/s, 0 = none; NTB ignores it)\n"
-		"       uswap -client -rn NODE | -tcp HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
+		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
 		"             [-ahead N] [-reserve N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
 		"             [-sigbus] [-forward] [-store] [-threads N] [-idle US] [-cdf] [-plugin PATH]...\n"
 		"             [-lost-ms MS] [-policy ghost|fifo] [-stats DIR] [-stats-sec N]\n"

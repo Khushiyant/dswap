@@ -11,3 +11,4 @@ jobs:
       - run: make SISCI=0
       - run: make SISCI=0 check
       - run: make test-emul
+      - run: make test-ntbid

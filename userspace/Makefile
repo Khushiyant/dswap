@@ -7,7 +7,7 @@ ASAN    = -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 SISCI  ?= 1
 ifeq ($(SISCI),1)
 TOOLS   = pagebench uswap
-FABRIC  = fabric.c fabric.h
+FABRIC  = fabric.c fabric.h ntbid.h
 ALL_CFLAGS  = $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -I$(DIS)/include -I$(DIS)/include/dis
 ALL_LDFLAGS = $(LDFLAGS) -L$(DIS)/lib64 -Wl,-rpath,$(DIS)/lib64
 LDLIBS     += -lsisci
@@ -57,6 +57,13 @@ test_emul: test_emul.c emul.h
 test-emul: test_emul
 	./test_emul
 
+# Pure functions of ntbid.h; needs neither SISCI nor Linux.
+test_ntbid: test_ntbid.c ntbid.h
+	$(CC) -O1 -g -Wall -Wextra test_ntbid.c -o $@
+
+test-ntbid: test_ntbid
+	./test_ntbid
+
 # One Linux machine, no fabric: tcp transport over loopback.
 check: uswap libuswap.so apps plugins/xor.so plugins/tee.so
 	./check.sh
@@ -73,6 +80,6 @@ install: $(TOOLS) uffdbench libuswap.so
 	install -m 644 uswap-donor@.service $(DESTDIR)$(PREFIX)/lib/systemd/system
 
 clean:
-	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) apps libuswap.so plugins/xor.so plugins/tee.so test_emul uswap-donor@.service
+	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) apps libuswap.so plugins/xor.so plugins/tee.so test_emul test_ntbid uswap-donor@.service
 
-.PHONY: all install clean test-emul check
+.PHONY: all install clean test-emul test-ntbid check

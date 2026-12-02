@@ -283,7 +283,7 @@ static int run(const struct method *m, uint64_t tag, const uint32_t *perm,
 	return bad != 0;
 }
 
-static int client(unsigned donor_node, unsigned pages, unsigned n, unsigned k,
+static int client(unsigned donor_node, unsigned inst, unsigned pages, unsigned n, unsigned k,
 		  int cpu, const char *only, const char *bg)
 {
 	uint32_t *perm = shuffled(pages);
@@ -298,7 +298,7 @@ static int client(unsigned donor_node, unsigned pages, unsigned n, unsigned k,
 	for (uint64_t pg = 0; pg < pages; pg++)
 		fill(dram + (size_t)PAGE * pg, pg, 0);
 
-	fabric_open(donor_node, pages);
+	fabric_open(donor_node, inst, pages);
 	SCI(SCICreateDMAQueue(fab.sd, &dq_wait, ADAPTER, 1, 0, &sci_err));
 	SCI(SCICreateDMAQueue(fab.sd, &bgq, ADAPTER, BG_PAGES, 0, &sci_err));
 	for (unsigned j = 0; j < MAX_BATCH; j++)
@@ -364,8 +364,8 @@ static void check_methods(const char *list)
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: pagebench -donor -rn NODE [-pages N] [-t SECONDS] [-idle US]\n"
-		"       pagebench -client -rn NODE [-pages N] [-n OPS] [-b PAGES] [-cpu CPU]\n"
+		"usage: pagebench -donor -rn NODE[:INST] [-pages N] [-t SECONDS] [-idle US]\n"
+		"       pagebench -client -rn NODE[:INST] [-pages N] [-n OPS] [-b PAGES] [-cpu CPU]\n"
 		"                 [-m METHOD,...] [-bg dma|pio] [-cdf]\n");
 	exit(2);
 }
@@ -388,7 +388,7 @@ int main(int argc, char **argv)
 		{ 0 }
 	};
 	enum { NONE, DONOR, CLIENT } role = NONE;
-	unsigned node = 0, pages = 8192, n = 10000, k = 1, timeout_s = DONOR_TIMEOUT;
+	unsigned node = 0, inst = 0, pages = 8192, n = 10000, k = 1, timeout_s = DONOR_TIMEOUT;
 	const char *bg = NULL;
 	char only[512] = "";
 	int cpu = 2, opt;
@@ -402,7 +402,8 @@ int main(int argc, char **argv)
 			role = CLIENT;
 			break;
 		case 'r':
-			node = parse_uint("-rn", optarg);
+			if (ntb_peer(optarg, &node, &inst))
+				errx(1, "-rn takes NODE or NODE:INST, not %s", optarg);
 			break;
 		case 'p':
 			pages = parse_uint("-pages", optarg);
@@ -451,6 +452,6 @@ int main(int argc, char **argv)
 	bg_pages = BG_PAGES; /* donor and client must agree on the layout */
 	pin(cpu);
 	if (role == DONOR)
-		return run_donor(node, pages, timeout_s);
-	return client(node, pages, n, k, cpu, only[0] ? only : NULL, bg);
+		return run_donor(node, inst, pages, timeout_s);
+	return client(node, inst, pages, n, k, cpu, only[0] ? only : NULL, bg);
 }

@@ -106,12 +106,27 @@ static void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg,
 	}
 }
 
+/* This host's node ID: SISCI segment IDs name the peer, see ntbid.h. */
+static unsigned local_node(void)
+{
+	unsigned id = 0;
+
+	SCI(SCIGetLocalNodeId(ADAPTER, &id, 0, &sci_err));
+	return id;
+}
+
 static volatile uint8_t *segment_create(sci_desc_t sd, sci_local_segment_t *seg,
-					sci_map_t *map, unsigned id, size_t size)
+					sci_map_t *map, unsigned id,
+					unsigned inst, size_t size)
 {
 	volatile uint8_t *mem;
 
-	SCI(SCICreateSegment(sd, seg, id, size, NULL, NULL, 0, &sci_err));
+	SCICreateSegment(sd, seg, id, size, NULL, NULL, 0, &sci_err);
+	if (sci_err == SCI_ERR_SEGMENTID_USED)
+		errx(1, "instance %u is in use on this host", inst);
+	if (sci_err != SCI_ERR_OK)
+		errx(1, "SCICreateSegment 0x%x: %s (0x%x)", id,
+		     SCIGetErrorString(sci_err), sci_err);
 	SCI(mem = SCIMapLocalSegment(*seg, map, 0, size, NULL, 0, &sci_err));
 	memset((void *)mem, 0, size);
 	SCI(SCIPrepareSegment(*seg, ADAPTER, 0, &sci_err));
@@ -210,7 +225,8 @@ static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
 	return pushed;
 }
 
-int run_donor(unsigned client_node, unsigned pages, unsigned timeout_s)
+int run_donor(unsigned client_node, unsigned inst, unsigned pages,
+	      unsigned timeout_s)
 {
 	sci_desc_t sd;
 	sci_local_segment_t lseg;
@@ -220,23 +236,27 @@ int run_donor(unsigned client_node, unsigned pages, unsigned timeout_s)
 	volatile uint8_t *mem, *cmem;
 	struct rusage ru;
 	uint64_t start;
-	unsigned pushed, intno = 0;
+	unsigned pushed, intno = 0, me;
 
 	SCI(SCIInitialize(0, &sci_err));
 	SCI(SCIOpen(&sd, 0, &sci_err));
-	mem = segment_create(sd, &lseg, &lmap, DONOR_SEG, donor_size(pages));
+	me = local_node();
+	mem = segment_create(sd, &lseg, &lmap, seg_id(SEG_DONOR, client_node, inst),
+			     inst, donor_size(pages));
 	start = now_ns();
 	for (uint64_t pg = 0; pg < pages; pg++)
 		fill(mem + roff(pg), pg, 0);
 
-	connect_retry(sd, &rseg, client_node, CLIENT_SEG);
+	connect_retry(sd, &rseg, client_node, seg_id(SEG_CLIENT, me, inst));
 	SCI(cmem = SCIMapRemoteSegment(rseg, &rmap, 0, loff(MAX_BATCH), NULL, 0, &sci_err));
 	SCI(SCICreateInterrupt(sd, &intr, ADAPTER, &intno, NULL, NULL, 0, &sci_err));
 	((struct ctrl *)cmem)->intno = intno;
-	_mm_sfence(); /* intno lands before ready */
+	((struct ctrl *)cmem)->abi = FABRIC_ABI;
+	_mm_sfence(); /* intno and abi land before ready */
 	((struct ctrl *)cmem)->ready = 1;
 	_mm_sfence();
-	printf("donor: %u pages exported, serving node %u\n", pages, client_node);
+	printf("donor: %u pages exported, serving node %u instance %u\n", pages,
+	       client_node, inst);
 	fflush(stdout);
 
 	pushed = serve_pushes(mem, cmem, pages, timeout_s, intr);
@@ -263,7 +283,7 @@ int run_donor(unsigned client_node, unsigned pages, unsigned timeout_s)
 	return 0;
 }
 
-void fabric_open(unsigned donor_node, unsigned pages)
+void fabric_open(unsigned donor_node, unsigned inst, unsigned pages)
 {
 	size_t rsize = donor_size(pages);
 	volatile uint8_t *lmem;
@@ -273,12 +293,14 @@ void fabric_open(unsigned donor_node, unsigned pages)
 	fab.npages = pages;
 	SCI(SCIInitialize(0, &sci_err));
 	SCI(SCIOpen(&fab.sd, 0, &sci_err));
-	lmem = segment_create(fab.sd, &fab.lseg, &fab.lmap, CLIENT_SEG,
+	lmem = segment_create(fab.sd, &fab.lseg, &fab.lmap,
+			      seg_id(SEG_CLIENT, donor_node, inst), inst,
 			      loff(MAX_BATCH + bg_pages));
 	fab.lctrl = (struct ctrl *)lmem;
 	fab.land = lmem + loff(0);
 
-	connect_retry(fab.sd, &fab.rseg, donor_node, DONOR_SEG);
+	connect_retry(fab.sd, &fab.rseg, donor_node,
+		      seg_id(SEG_DONOR, local_node(), inst));
 	if (SCIGetRemoteSegmentSize(fab.rseg) != rsize)
 		errx(1, "the donor has a different -pages");
 	SCI(fab.rmem = SCIMapRemoteSegment(fab.rseg, &fab.rmap, 0, rsize, NULL, 0, &sci_err));
@@ -293,6 +315,9 @@ void fabric_open(unsigned donor_node, unsigned pages)
 	start = 0;
 	while (!fab.lctrl->ready)
 		spin_guard(&start, &spins, 30 * NSEC_PER_SEC, "the donor to connect");
+	if (fab.lctrl->abi != FABRIC_ABI)
+		errx(1, "the donor speaks fabric ABI %llu, this client %u: rebuild both",
+		     (unsigned long long)fab.lctrl->abi, FABRIC_ABI);
 	SCI(SCIConnectInterrupt(fab.sd, &fab.intr, donor_node, ADAPTER, fab.lctrl->intno,
 				SCI_INFINITE_TIMEOUT, 0, &sci_err));
 }
@@ -482,13 +507,13 @@ void pio_flush(uint64_t pg)
 /* One NTB connection (fab), so c is unused. */
 static void *ntb_open(const char *donor, unsigned pages)
 {
-	unsigned node = parse_uint("the donor node", donor);
+	unsigned node, inst;
 
-	if (!node)
-		errx(1, "the donor node must be a node ID");
+	if (ntb_peer(donor, &node, &inst))
+		errx(1, "the donor must be NODE or NODE:INST, not %s", donor);
 	if (fab.npages)
 		errx(1, "the ntb transport opens one connection only");
-	fabric_open(node, pages);
+	fabric_open(node, inst, pages);
 	return &fab;
 }
 
@@ -543,11 +568,11 @@ static int ntb_forward(void *c, uint32_t pg, unsigned off, unsigned len, uint64_
 
 static int ntb_serve(const char *client, unsigned pages, unsigned timeout_s)
 {
-	unsigned node = parse_uint("the client node", client);
+	unsigned node, inst;
 
-	if (!node)
-		errx(1, "the client node must be a node ID");
-	return run_donor(node, pages, timeout_s);
+	if (ntb_peer(client, &node, &inst))
+		errx(1, "the client must be NODE or NODE:INST, not %s", client);
+	return run_donor(node, inst, pages, timeout_s);
 }
 
 const struct transport ntb = {
