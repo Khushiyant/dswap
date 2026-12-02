@@ -1,9 +1,9 @@
 #!/bin/busybox sh
 # SPDX-License-Identifier: GPL-2.0
-# Guest init. The cmdline carries dswap_port=N and dswap_case=ok|kill.
+# Guest init. The cmdline carries dswap_port=N and dswap_case=ok|kill|rdma.
 /bin/busybox mkdir -p /proc /sys /dev /cg /tmp /bin /sbin
 /bin/busybox --install -s /bin
-export PATH=/bin:/sbin
+export PATH=/bin:/sbin:/usr/bin
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
@@ -27,6 +27,23 @@ ifconfig lo up
 ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
 route add default gw 10.0.2.2
 sleep 1
+
+if [ "$CASE" = rdma ]; then
+	# soft-RoCE on eth0; verbs loopback to our own address
+	for m in $(cat /rdma/mods); do insmod /rdma/$m.ko || fail "insmod $m"; done
+	rdma link add rxe0 type rxe netdev eth0 || fail "rdma link add"
+	rdma link show
+	A=10.0.2.15
+	rping -s -a $A -v -C 5 &
+	sleep 2
+	rping -c -a $A -v -C 5 || fail "rping client"
+	wait
+	ib_read_lat -d rxe0 -n 100 -F &
+	sleep 2
+	ib_read_lat -d rxe0 -n 100 -F $A || fail "ib_read_lat client"
+	wait
+	done_with "PASS $CASE"
+fi
 
 # zswap would answer swap-out before the device sees it
 [ -e /sys/module/zswap/parameters/enabled ] &&

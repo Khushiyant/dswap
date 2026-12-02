@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0
 # Boot a stock Ubuntu kernel in QEMU (TCG, no sudo, no KVM), load dswap.ko,
 # swap a 48 MB hog to a uswap donor on this host over TCP.
-#   run.sh [ok|kill|all]
+#   run.sh [ok|kill|rdma|all]
 # ok:   hog verifies, swapoff reads everything back, rmmod.
 # kill: the donor is killed while the hog runs; expect I/O errors, no oops.
+# rdma: (not in all) bring up soft-RoCE (rdma_rxe on eth0) and run rping and
+#       ib_read_lat against the guest's own address. Needs a few more debs.
 set -u
 KVER=${KVER:-6.8.0-151-generic}
 PORT=${PORT:-7600}
@@ -34,10 +36,56 @@ make -C "$HERE/.." KDIR=/lib/modules/$KVER/build >/dev/null || die "module build
 make -C "$ROOT/userspace" SISCI=0 uswap >/dev/null || die "uswap build"
 gcc -static -O2 -Wall -o "$W/hog" "$HERE/hog.c" || die "hog build"
 
+# rdma case: Ubuntu modules + verbs userspace, never the host's OFED
+stage_rdma() {
+	local x=$W/rdma/x seen= m
+	if [ ! -d "$x" ]; then
+		mkdir -p "$W/rdma" && (cd "$W/rdma" &&
+		 apt-get download linux-modules-$KVER linux-modules-extra-$KVER \
+		  libibverbs1=39.0-1 ibverbs-providers=39.0-1 librdmacm1=39.0-1 \
+		  rdmacm-utils=39.0-1 libibumad3=39.0-1 perftest=4.4+0.37-1 \
+		  libnl-3-200=3.5.0-0.1 libnl-route-3-200=3.5.0-0.1 \
+		  iproute2=5.15.0-1ubuntu2.2 &&
+		 for d in *.deb; do dpkg-deb -x "$d" x || exit 1; done) ||
+			{ rm -rf "$x"; die "rdma packages"; }
+	fi
+	mkdir -p "$W/rd/rdma"
+	# insmod does not resolve dependencies: copy .ko files in load order
+	modorder() {
+		local f d
+		case " $seen " in *" $1 "*) return ;; esac
+		seen="$seen $1"
+		f=$(find "$x/lib/modules" -name "$1.ko")
+		[ -n "$f" ] || return 0	# built in
+		for d in $(modinfo -F depends "$f" | tr , ' '); do modorder $d; done
+		cp "$f" "$W/rd/rdma/"
+		echo $1 >> "$W/rd/rdma/mods"
+	}
+	# crc32_generic: rxe's ICRC wants the crypto algo, no depends entry
+	for m in rdma_rxe rdma_ucm ib_uverbs crc32_generic; do modorder $m; done
+	# binaries and the libs ldd finds, at their guest paths; the debs' libs
+	# win over the host's
+	local XL=$x/usr/lib/x86_64-linux-gnu:$x/lib/x86_64-linux-gnu f l
+	for f in usr/bin/rdma usr/bin/rping usr/bin/ib_read_lat \
+	    usr/lib/x86_64-linux-gnu/libibverbs/librxe-rdmav34.so \
+	    usr/lib/x86_64-linux-gnu/librdmacm.so.1; do
+		for l in "$x/$f" $(LD_LIBRARY_PATH=$XL ldd "$x/$f" |
+		    tr -s ' \t' '\n\n' | grep '^/'); do
+			mkdir -p "$W/rd$(dirname "${l#$x}")"
+			cp -L "$l" "$W/rd${l#$x}"
+		done
+	done
+	# libgcc_s: pthread_exit dlopens it, ldd misses it
+	cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1 "$W/rd/lib/x86_64-linux-gnu/"
+	mkdir -p "$W/rd/etc/libibverbs.d"
+	cp "$x/etc/libibverbs.d/rxe.driver" "$W/rd/etc/libibverbs.d/"
+}
+
 # initramfs
 rm -rf "$W/rd"
 mkdir -p "$W/rd/bin"
 cp /usr/bin/busybox "$W/rd/bin/busybox"
+case " $CASES " in *" rdma "*) stage_rdma ;; esac
 cp "$HERE/../dswap.ko" "$W/hog" "$W/rd/"
 cp "$HERE/init" "$W/rd/init"
 chmod +x "$W/rd/init"
@@ -45,15 +93,17 @@ chmod +x "$W/rd/init"
 	> "$W/initrd" || die "cpio"
 
 run_case() {
-	local c=$1 port=$2 log=$W/serial-$1.log donor qemu t0=$SECONDS
-	"$ROOT/userspace/uswap" -donor -tcp :$port -pages 16384 -t 3600 \
-		> "$W/donor-$c.log" 2>&1 &
-	donor=$!
-	PIDS+=($donor)
-	for _ in $(seq 50); do
-		grep -q listening "$W/donor-$c.log" && break
-		sleep 0.1
-	done
+	local c=$1 port=$2 log=$W/serial-$1.log donor= qemu t0=$SECONDS
+	if [ "$c" != rdma ]; then
+		"$ROOT/userspace/uswap" -donor -tcp :$port -pages 16384 -t 3600 \
+			> "$W/donor-$c.log" 2>&1 &
+		donor=$!
+		PIDS+=($donor)
+		for _ in $(seq 50); do
+			grep -q listening "$W/donor-$c.log" && break
+			sleep 0.1
+		done
+	fi
 	: > "$log"
 	timeout 600 qemu-system-x86_64 -accel tcg -smp 2 -m 256 -nographic \
 		-no-reboot -kernel "$W/vmlinuz" -initrd "$W/initrd" \
@@ -72,7 +122,7 @@ run_case() {
 		echo "case kill: donor killed"
 	fi
 	wait $qemu
-	kill $donor 2>/dev/null
+	[ -n "$donor" ] && kill $donor 2>/dev/null
 	local res bad
 	res=$(grep -a "DSWAP_RESULT" "$log" | tr -d '\r' | tail -1)
 	bad=$(grep -aE "Oops|BUG:|WARNING:|Call Trace|Kernel panic|general protection" "$log")
