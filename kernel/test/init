@@ -1,7 +1,7 @@
 #!/bin/busybox sh
 # SPDX-License-Identifier: GPL-2.0
 # Guest init. The cmdline carries dswap_port=N, dswap_queues=N and dswap_case=
-# ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race.
+# ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race|rdma-sync.
 /bin/busybox mkdir -p /proc /sys /dev /cg /tmp /bin /sbin
 /bin/busybox --install -s /bin
 export PATH=/bin:/sbin:/usr/bin
@@ -32,6 +32,7 @@ sleep 1
 
 MOD="insmod /dswap.ko donor=10.0.2.2 port=$PORT pages=16384 lost_ms=5000"
 LOOP=
+SYNC=
 MOD2=
 case $CASE in
 rdma*)
@@ -45,6 +46,7 @@ rdma*)
 esac
 case $CASE in
 kill|rdma-kill|rdma-timeout|rdma-remove) LOOP=loop ;;
+rdma-sync) SYNC=1 ;;
 esac
 
 if [ "$CASE" = rdma ]; then
@@ -84,6 +86,7 @@ rdma-*)
 	start_donor
 	# dswap.ko waits for the transport; dswap_rdma.ko then makes the device
 	MOD="insmod /dswap.ko transport=rdma donor=$A port=$PORT pages=16384 lost_ms=5000 queues=${QUEUES:-0}"
+	[ -n "$SYNC" ] && MOD="$MOD sync=1"
 	MOD2="insmod /dswap_rdma.ko"
 	;;
 esac
@@ -214,6 +217,12 @@ IN1=$(vm pswpin)
 echo "SWAP_RA $RA0 -> $RA1, pswpin $IN0 -> $IN1"
 grep -E 'pswp(in|out)' /proc/vmstat
 grep -E '^(swap|anon|file)' /cg/t/memory.stat | head -3
+if [ -n "$SYNC" ]; then
+	# no swap cache, so no readahead: swap_ra flat while pswpin rose
+	[ $RA1 -eq $RA0 ] && [ $IN1 -gt $IN0 ] || fail "swap_ra moved or pswpin did not"
+	grep -q '\[none\]' /sys/block/dswap0/queue/scheduler ||
+		fail "scheduler is not none"
+fi
 # swapoff reads every page back; lift the limit so it can
 echo max > /cg/t/memory.max
 swapoff /dev/dswap0 || fail swapoff

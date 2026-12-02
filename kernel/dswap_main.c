@@ -29,6 +29,7 @@ static unsigned int port = 7600;
 static unsigned int pages = 16384;
 static unsigned int lost_ms = 1000;
 static unsigned int queues;
+static bool sync;
 
 module_param(transport, charp, 0444);
 MODULE_PARM_DESC(transport, "tcp (default) or rdma");
@@ -43,6 +44,8 @@ MODULE_PARM_DESC(lost_ms, "a silent donor is lost after this many ms: per call f
 		 "for rdma per request, counted from blk_mq_start_request, so time queued behind other I/O counts");
 module_param(queues, uint, 0444);
 MODULE_PARM_DESC(queues, "hardware queues for an async transport, 0: one per CPU");
+module_param(sync, bool, 0444);
+MODULE_PARM_DESC(sync, "swap in synchronously: no swap cache, no I/O scheduler; rdma only");
 
 /* Requests in flight per hardware queue of an async transport. */
 #define DSWAP_QUEUE_DEPTH	64
@@ -282,6 +285,12 @@ static int dswap_create(const struct dswap_tr_ops *ops)
 	struct request_queue *q;
 	int r;
 
+	if (sync && !ops->submit) {
+		/* the I/O thread would run queue_rq's work, not the faulting task */
+		pr_err("dswap: sync=1 needs a transport that submits from queue_rq (rdma), not %s\n",
+		       ops->name);
+		return -EINVAL;
+	}
 	d->ops = ops;
 	d->dead = false;
 	d->going = false;
@@ -308,6 +317,13 @@ static int dswap_create(const struct dswap_tr_ops *ops)
 	d->set.cmd_size = ops->submit ? ops->cmd_size :
 					sizeof(struct dswap_cmd);
 	d->set.flags = BLK_MQ_F_SHOULD_MERGE;
+	if (sync)
+		/*
+		 * Without an elevator queue_rq runs in the task that submitted
+		 * the bio. This only matters with a single hardware queue: with
+		 * several, blk-mq defaults to no elevator anyway.
+		 */
+		d->set.flags |= BLK_MQ_F_NO_SCHED_BY_DEFAULT;
 	r = blk_mq_alloc_tag_set(&d->set);
 	if (r)
 		goto none;
@@ -337,6 +353,16 @@ static int dswap_create(const struct dswap_tr_ops *ops)
 	blk_queue_flag_set(QUEUE_FLAG_NONROT, q);
 	if (ops->submit)
 		blk_queue_rq_timeout(q, msecs_to_jiffies(lost_ms));
+	if (sync)
+		/*
+		 * swapon sees it and sets SWP_SYNCHRONOUS_IO: a swap-in then
+		 * skips the swap cache and readahead. The flag is documented
+		 * as "completes in submit context"; this device does not: it
+		 * completes from the CQ's softirq. That is safe because the
+		 * swap-in path with the flag reads with submit_bio_wait(),
+		 * which waits for the bio's completion wherever it comes from.
+		 */
+		blk_queue_flag_set(QUEUE_FLAG_SYNCHRONOUS, q);
 
 	d->disk->fops = &dswap_fops;
 	d->disk->flags |= GENHD_FL_NO_PART;
@@ -355,9 +381,9 @@ static int dswap_create(const struct dswap_tr_ops *ops)
 	r = add_disk(d->disk);
 	if (r)
 		goto stop;
-	pr_info("dswap: /dev/dswap0, %u pages from %s:%u over %s, %u queue%s\n",
+	pr_info("dswap: /dev/dswap0, %u pages from %s:%u over %s, %u queue%s%s\n",
 		pages, donor, port, ops->name, d->set.nr_hw_queues,
-		d->set.nr_hw_queues == 1 ? "" : "s");
+		d->set.nr_hw_queues == 1 ? "" : "s", sync ? ", sync" : "");
 	return 0;
 stop:
 	if (d->thr)

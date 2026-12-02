@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 # Boot a stock Ubuntu kernel in QEMU (TCG, no sudo, no KVM), load dswap.ko,
 # swap a 48 MB hog to a uswap donor on this host over TCP.
-#   run.sh [ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race|all]
+#   run.sh [ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race|rdma-sync|all]
 # ok:   hog verifies, swapoff reads everything back, rmmod.
 # kill: the donor is killed while the hog runs; expect I/O errors, no oops.
 # The rdma cases (not in all) bring up soft-RoCE (rdma_rxe on eth0) and talk
@@ -20,6 +20,8 @@
 #            and rmmod rdma_rxe must all work.
 # rdma-race: with the device idle, rmmod dswap_rdma races "rdma link delete"
 #            three times (each order, and at once): no oops, no hang.
+# rdma-sync: as rdma-ok with sync=1: swap readahead must stay off while
+#            pswpin rises, and the queue must have no I/O scheduler.
 # SMP and QUEUES set the guest's CPUs and the module's queues (0: one per CPU).
 set -u
 KVER=${KVER:-6.8.0-151-generic}

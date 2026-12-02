@@ -149,7 +149,8 @@ modules loaded first.) `rmmod dswap_rdma` removes the device, once no swap is
 on it. If the RDMA device goes away under it (`rdma link delete`, a provider
 unload) the device fails all I/O and lets go of the RDMA device.
 `make -C kernel OFED=/usr/src/ofa_kernel/default` builds `dswap_rdma.ko`
-against MLNX_OFED.
+against MLNX_OFED. `sync=1` (RDMA only) swaps in without the swap cache and
+without an I/O scheduler, which suits a fast transport.
 
 `kernel/test/run.sh` boots a stock Ubuntu kernel in QEMU, without root or
 KVM, and swaps a 48 MB process to a local donor; the `rdma-*` cases do the
