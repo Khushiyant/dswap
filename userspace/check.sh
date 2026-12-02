@@ -40,10 +40,14 @@ fail() {
 	exit 1
 }
 
+# The transport under test: tcp over loopback, or rdma over the host's own
+# IPoIB/RoCE address (RDMA_ADDR), which loops back through the HCA.
+dtr=-tcp dbind= chost=127.0.0.1
+
 # donor_up PAGES: start a donor on a fresh port and wait until it listens.
 donor_up() {
 	port=$((port + 1))
-	$USWAP -donor -tcp $port -pages $1 -cpu 0 -t 60 >"$tmp/donor.$port" 2>&1 &
+	$USWAP -donor $dtr $dbind$port -pages $1 -cpu 0 -t 60 >"$tmp/donor.$port" 2>&1 &
 	dpid=$!
 	for i in $(seq 100); do
 		grep -q listening "$tmp/donor.$port" && return
@@ -75,7 +79,7 @@ client() {
 	if [ "$2" = handler ]; then cpus=$handler; else cpus=$sigbus; fi
 	shift 2
 	donor_up 4096
-	$USWAP -client -tcp 127.0.0.1:$port -pages 4096 -resident 1024 \
+	$USWAP -client $dtr $chost:$port -pages 4096 -resident 1024 \
 		$cpus -ops 100000 -verify "$@" >"$tmp/out" 2>&1 || fail "$name"
 	donor_done "$name"
 }
@@ -176,6 +180,51 @@ if [ "$ncpu" -ge 4 ]; then
 	[ $rc -eq 1 ] && [ $ms -lt 1000 ] && grep -q "donor lost" "$tmp/out" ||
 		fail "kill, 3 threads: client exit $rc after $ms ms"
 	echo "ok: donor killed under 3 threads, client exit after $ms ms"
+fi
+
+# RDMA: only where an adapter exists and uswap was built with it (make passes
+# RDMA=1 then). Loopback through the HCA, with -verify, then a killed donor.
+rdma_addr() {
+	for d in /sys/class/infiniband/*; do
+		for n in "$d"/device/net/*; do
+			[ -e "$n" ] || continue
+			a=$(ip -4 -o addr show dev "${n##*/}" scope global 2>/dev/null |
+				awk '{sub("/.*", "", $4); print $4; exit}')
+			[ -n "$a" ] && { echo "$a"; return; }
+		done
+	done
+}
+if [ "${RDMA:-0}" != 1 ]; then
+	echo "skip: rdma (built without RDMA)"
+elif [ -z "$(ls /sys/class/infiniband 2>/dev/null)" ]; then
+	echo "skip: rdma (no RDMA device in /sys/class/infiniband)"
+elif [ -z "${RDMA_ADDR:-$(rdma_addr)}" ]; then
+	echo "skip: rdma (no IP address on an RDMA device's netdev; set RDMA_ADDR)"
+else
+	RDMA_ADDR=${RDMA_ADDR:-$(rdma_addr)}
+	dtr=-rdma dbind=$RDMA_ADDR: chost=$RDMA_ADDR
+	client "uswap -sigbus -rdma $RDMA_ADDR -verify" sigbus -sigbus -store -writes 50
+	if [ "$ncpu" -ge 4 ]; then
+		client "uswap -sigbus -rdma -threads 3 -ahead 8 -verify" sigbus -sigbus \
+			-threads 3 -ahead 8 -store -writes 50
+		donor_up 4096
+		$USWAP -client $dtr $chost:$port -pages 4096 -resident 1024 $sigbus \
+			-sigbus -threads 3 -ahead 8 -ops 100000000 -lost-ms 200 >"$tmp/out" 2>&1 &
+		cpid=$!
+		sleep 1
+		kill -0 $cpid 2>/dev/null || fail "rdma kill: the client ended early"
+		kill -KILL $dpid
+		t0=$(date +%s%N)
+		wait $cpid
+		rc=$?
+		ms=$((($(date +%s%N) - t0) / 1000000))
+		{ wait $dpid; } 2>/dev/null
+		dpid=
+		[ $rc -eq 1 ] && [ $ms -lt 1000 ] && grep -q "donor lost" "$tmp/out" ||
+			fail "rdma kill: client exit $rc after $ms ms"
+		echo "ok: rdma donor killed under 3 threads, client exit after $ms ms"
+	fi
+	dtr=-tcp dbind= chost=127.0.0.1
 fi
 
 # preload NAME ARGS...: run an apps kernel under libuswap.so, with $plugin if

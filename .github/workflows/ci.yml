@@ -8,6 +8,7 @@ jobs:
         working-directory: userspace
     steps:
       - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libibverbs-dev librdmacm-dev
       - run: make SISCI=0
       - run: make SISCI=0 check
       - run: make SISCI=0 check-tsan

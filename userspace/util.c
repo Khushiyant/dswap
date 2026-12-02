@@ -20,6 +20,10 @@ const struct transport *transport_find(const char *name)
 	if (!strcmp(name, ntb.name))
 		return &ntb;
 #endif
+#ifdef HAVE_RDMA
+	if (!strcmp(name, rdma.name))
+		return &rdma;
+#endif
 	return strcmp(name, tcp.name) ? NULL : &tcp;
 }
 

@@ -56,7 +56,7 @@ struct transport {
 
 extern const struct transport *tr; /* set before swap_start */
 extern void *tr_conn; /* what tr->open returned */
-extern const struct transport ntb, tcp; /* ntb exists only with SISCI */
+extern const struct transport ntb, tcp, rdma; /* ntb needs SISCI, rdma needs RDMA */
 /* A donor silent this long is lost. Set before tr->open. */
 extern unsigned lost_ms;
 /*

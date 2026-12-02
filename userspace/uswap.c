@@ -41,7 +41,7 @@
 #endif
 #include "swap.h"
 
-#define MAX_CPUS 64
+#define MAX_CPUS 256
 
 static int show_cdf, plain_store, lock_mem;
 static unsigned nthreads = 1;
@@ -320,9 +320,9 @@ static int workload(int local, unsigned ops, unsigned writes, int seq, int check
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: uswap -donor -rn NODE[:INST] | -tcp [:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
+		"usage: uswap -donor -rn NODE[:INST] | -tcp [:]PORT | -rdma [ADDR:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
 		"             [-bw MBIT] (TCP donor only: limit to MBIT Mbit/s, 0 = none; NTB ignores it)\n"
-		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
+		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT | -rdma HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
 		"             [-ahead N] [-reserve N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
 		"             [-sigbus] [-forward] [-store] [-threads N]\n"
 		"             [-slots N] [-idle US] [-cdf] [-plugin PATH]...\n"
@@ -340,6 +340,7 @@ int main(int argc, char **argv)
 		{ "local",    no_argument,       NULL, 'L' },
 		{ "rn",       required_argument, NULL, 'r' },
 		{ "tcp",      required_argument, NULL, 'N' },
+		{ "rdma",     required_argument, NULL, 'A' },
 		{ "pages",    required_argument, NULL, 'p' },
 		{ "resident", required_argument, NULL, 'R' },
 		{ "fetch",    required_argument, NULL, 'f' },
@@ -416,6 +417,14 @@ int main(int argc, char **argv)
 			node = optarg;
 			tr = &tcp;
 			break;
+		case 'A':
+#ifndef HAVE_RDMA
+			errx(1, "built without RDMA; use -tcp");
+#else
+			node = optarg;
+			tr = &rdma;
+			break;
+#endif
 		case 'p':
 			npages = parse_uint("-pages", optarg);
 			break;

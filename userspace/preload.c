@@ -804,7 +804,16 @@ __attribute__((constructor)) static void uswap_init(void)
 	const char *s;
 
 	node = getenv("USWAP_NODE");
-	if (getenv("USWAP_DONOR")) {
+	if (getenv("USWAP_RDMA")) {
+		if (node || getenv("USWAP_DONOR"))
+			errx(1, "set one of USWAP_NODE, USWAP_DONOR and USWAP_RDMA");
+#ifndef HAVE_RDMA
+		errx(1, "built without RDMA; use USWAP_DONOR");
+#else
+		node = getenv("USWAP_RDMA");
+		tr = &rdma;
+#endif
+	} else if (getenv("USWAP_DONOR")) {
 		if (node)
 			errx(1, "set USWAP_NODE or USWAP_DONOR, not both");
 		node = getenv("USWAP_DONOR");

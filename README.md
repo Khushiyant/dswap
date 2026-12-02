@@ -60,7 +60,11 @@ uses its own instance on both hosts. To keep one running, put its options in
     sudo systemctl enable --now uswap-donor@node8
 
 Over TCP the donor takes `-tcp :PORT` and the client sets
-`USWAP_DONOR=host:port`.
+`USWAP_DONOR=host:port`. Over RDMA (InfiniBand or RoCE, built when libibverbs
+and librdmacm are installed, `make RDMA=0` to skip) the donor takes `-rdma
+[ADDR:]PORT` and the client `USWAP_RDMA=host:port`. It needs no root, but
+`ulimit -l` must cover the region. The donor trusts its network: anyone who can
+reach the port can read and write the region.
 
 If the donor stops answering for `USWAP_LOST_MS` (default 1000), the program
 exits with `uswap: donor lost` rather than hang or use a page it never got

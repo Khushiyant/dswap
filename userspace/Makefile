@@ -4,7 +4,7 @@ CFLAGS ?= -O2 -g
 ASAN    = -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 TSAN    = -O1 -fsanitize=thread -fno-omit-frame-pointer
 
-# SISCI=0 builds uswap and libuswap.so with the tcp transport only.
+# SISCI=0 builds uswap and libuswap.so without the ntb transport.
 SISCI  ?= 1
 ifeq ($(SISCI),1)
 TOOLS   = pagebench uswap
@@ -18,7 +18,16 @@ ALL_CFLAGS  = $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -DNO_SISCI
 ALL_LDFLAGS = $(LDFLAGS)
 endif
 LDLIBS     += -ldl
-SRC     = $(filter %.c,$(FABRIC)) tcp.c util.c
+
+# RDMA=0 builds without the rdma transport; by default it is built when
+# libibverbs and librdmacm are installed.
+RDMA   ?= $(shell printf '\043include <infiniband/verbs.h>\n\043include <rdma/rdma_cma.h>\n' | $(CC) $(CPPFLAGS) -E -x c - >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(RDMA),1)
+RDMASRC  = rdma.c
+ALL_CFLAGS += -DHAVE_RDMA
+LDLIBS     += -libverbs -lrdmacm
+endif
+SRC     = $(filter %.c,$(FABRIC)) tcp.c util.c $(RDMASRC)
 
 all: $(TOOLS) uffdbench libuswap.so
 
@@ -27,7 +36,7 @@ pagebench pagebench-asan: ALL_CFLAGS += -mavx2
 uswap uswap-asan: EXTRA = swap.c pin.c prom.c
 uswap uswap-asan: swap.c pin.c prom.c swap.h emul.h
 
-$(TOOLS): %: %.c $(FABRIC) tcp.c util.c transport.h
+$(TOOLS): %: %.c $(FABRIC) tcp.c util.c $(RDMASRC) transport.h
 	$(CC) $(ALL_CFLAGS) $(ALL_LDFLAGS) $*.c $(EXTRA) $(SRC) $(LDLIBS) -o $@
 
 # uffdbench uses neither SISCI nor the fabric, so it builds the same way
@@ -37,16 +46,16 @@ uffdbench: uffdbench.c tcp.c util.c transport.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -DNO_SISCI $(LDFLAGS) uffdbench.c tcp.c util.c -o $@
 
 # Sanitizer builds, for correctness checks only.
-$(TOOLS:=-asan): %-asan: %.c $(FABRIC) tcp.c util.c transport.h
+$(TOOLS:=-asan): %-asan: %.c $(FABRIC) tcp.c util.c $(RDMASRC) transport.h
 	$(CC) $(ALL_CFLAGS) $(ASAN) $(ALL_LDFLAGS) $*.c $(EXTRA) $(SRC) $(LDLIBS) -o $@
 
 # Hidden visibility keeps swap.c's globals from interposing on the program's;
 # initial-exec TLS keeps __thread accesses in the SIGBUS handler from malloc.
-libuswap.so: preload.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c transport.h
+libuswap.so: preload.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c $(RDMASRC) transport.h
 	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -ftls-model=initial-exec $(ALL_LDFLAGS) preload.c swap.c pin.c prom.c $(SRC) $(LDLIBS) -o $@
 
 # ThreadSanitizer build of uswap, for check-tsan.
-uswap-tsan: uswap.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c transport.h
+uswap-tsan: uswap.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c $(RDMASRC) transport.h
 	$(CC) $(ALL_CFLAGS) $(TSAN) $(ALL_LDFLAGS) uswap.c swap.c pin.c prom.c $(SRC) $(LDLIBS) -o $@
 
 apps: apps.c
@@ -71,12 +80,12 @@ test-ntbid: test_ntbid
 
 # One Linux machine, no fabric: tcp transport over loopback.
 check: uswap libuswap.so apps plugins/xor.so plugins/tee.so
-	./check.sh
+	RDMA=$(RDMA) ./check.sh
 
 # The same checks under ThreadSanitizer; the libuswap steps run uninstrumented.
 # setarch -R: TSan aborts on "unexpected memory mapping" with ASLR on.
 check-tsan: uswap-tsan uswap libuswap.so apps plugins/xor.so plugins/tee.so
-	USWAP=./uswap-tsan setarch $(shell uname -m) -R ./check.sh
+	RDMA=$(RDMA) USWAP=./uswap-tsan setarch $(shell uname -m) -R ./check.sh
 
 install: $(TOOLS) uffdbench libuswap.so
 	install -d $(DESTDIR)$(PREFIX)/bin
