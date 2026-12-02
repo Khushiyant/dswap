@@ -19,7 +19,7 @@ endif
 LDLIBS     += -ldl
 SRC     = $(filter %.c,$(FABRIC)) tcp.c util.c
 
-all: $(TOOLS) libuswap.so
+all: $(TOOLS) uffdbench libuswap.so
 
 pagebench pagebench-asan: ALL_CFLAGS += -mavx2
 
@@ -28,6 +28,12 @@ uswap uswap-asan: swap.c pin.c prom.c swap.h emul.h
 
 $(TOOLS): %: %.c $(FABRIC) tcp.c util.c transport.h
 	$(CC) $(ALL_CFLAGS) $(ALL_LDFLAGS) $*.c $(EXTRA) $(SRC) $(LDLIBS) -o $@
+
+# uffdbench uses neither SISCI nor the fabric, so it builds the same way
+# with SISCI=1 and SISCI=0. It has no -asan build: sanitizer timings must
+# never be cited.
+uffdbench: uffdbench.c tcp.c util.c transport.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -DNO_SISCI $(LDFLAGS) uffdbench.c tcp.c util.c -o $@
 
 # Sanitizer builds, for correctness checks only.
 $(TOOLS:=-asan): %-asan: %.c $(FABRIC) tcp.c util.c transport.h
@@ -55,9 +61,9 @@ test-emul: test_emul
 check: uswap libuswap.so apps plugins/xor.so plugins/tee.so
 	./check.sh
 
-install: $(TOOLS) libuswap.so
+install: $(TOOLS) uffdbench libuswap.so
 	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 755 $(TOOLS) $(DESTDIR)$(PREFIX)/bin
+	install -m 755 $(TOOLS) uffdbench $(DESTDIR)$(PREFIX)/bin
 	install -d $(DESTDIR)$(PREFIX)/lib
 	install -m 755 libuswap.so $(DESTDIR)$(PREFIX)/lib
 	install -d $(DESTDIR)$(PREFIX)/include/dswap
@@ -67,6 +73,6 @@ install: $(TOOLS) libuswap.so
 	install -m 644 uswap-donor@.service $(DESTDIR)$(PREFIX)/lib/systemd/system
 
 clean:
-	rm -f $(TOOLS) $(TOOLS:=-asan) apps libuswap.so plugins/xor.so plugins/tee.so test_emul uswap-donor@.service
+	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) apps libuswap.so plugins/xor.so plugins/tee.so test_emul uswap-donor@.service
 
 .PHONY: all install clean test-emul check

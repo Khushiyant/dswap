@@ -67,9 +67,10 @@ back.
 (0 means no limit; an NTB donor ignores it).
 
 `uswap -client` runs a synthetic workload against a donor, `pagebench`
-compares the ways SISCI can move a page, and `make apps` builds the test
-workloads. `run.sh` runs any of them on two hosts over SSH; its settings are
-at the top of the script.
+compares the ways SISCI can move a page, `uffdbench` times a page fault with
+each way of catching it, and `make apps` builds the test workloads. `run.sh`
+runs any of them on two hosts over SSH; its settings are at the top of the
+script.
 
 ## Settings
 
