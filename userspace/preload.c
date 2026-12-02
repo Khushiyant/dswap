@@ -852,6 +852,8 @@ __attribute__((constructor)) static void uswap_init(void)
 	if (!io_chunk || !threads)
 		errx(1, "USWAP_IO_CHUNK and USWAP_THREADS must be at least 1");
 	pin_pages = io_chunk;
+	/* Every faulting thread fetches with sigbus; a handler thread alone. */
+	fetch_slots = sigbus ? env_uint("USWAP_FETCH_SLOTS", ncpu < FETCH_SLOTS_MAX ? ncpu : FETCH_SLOTS_MAX) : 1;
 	swap_check(threads);
 	forward = env_uint("USWAP_FORWARD", sigbus);
 	if (forward > 1 || (forward && !sigbus))

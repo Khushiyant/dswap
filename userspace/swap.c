@@ -89,7 +89,7 @@ static uint32_t evictions, *stamp;
 #define GHOST_K 16 /* every GHOST_Kth eviction first demotes pfifo's oldest */
 /* Page in each staging slot, NO_PAGE, or ZAPPING while being unmapped. */
 static uint32_t slot_page[STAGE_SLOTS];
-static struct line fetch_lock; /* held across a fetch and the mapping */
+static struct line slot_busy; /* bit s: fetch slot s is taken, see slot_get */
 /*
  * Written under the lock, but the evictor polls them without it (see
  * free_budget); a separate line from the lock keeps pollers and lock
@@ -98,6 +98,21 @@ static struct line fetch_lock; /* held across a fetch and the mapping */
 static struct {
 	unsigned fifo_head, resident, staged, fetching;
 } __attribute__((aligned(64))) cnt;
+
+/*
+ * Stores to cnt, evictions and state are atomic because pollers read them
+ * without the lock; the writers all hold it, so a plain read under the lock
+ * is fine. Relaxed unless a store publishes data (see resident_add).
+ */
+static void cnt_add(unsigned *c, int d)
+{
+	__atomic_store_n(c, *c + d, __ATOMIC_RELAXED);
+}
+
+static void set_state(uint32_t p, uint8_t st)
+{
+	__atomic_store_n(&state[p], st, __ATOMIC_RELAXED);
+}
 /*
  * 1 while the evictor sleeps, or is about to, in a futex wait on this word.
  * Only the evictor sets it; a waker clears it first.
@@ -213,6 +228,12 @@ static void futex(uint32_t *addr, int op, uint32_t val)
 /* Donor lost: nothing can be served, so exit. No stdio (signal context). */
 static void __attribute__((noreturn)) lost(const char *why)
 {
+	static int losing;
+
+	/* Several threads can find it at once; one reports, the rest wait. */
+	if (__atomic_exchange_n(&losing, 1, __ATOMIC_ACQ_REL))
+		for (;;)
+			_mm_pause();
 	for (unsigned i = 0; i < nlost; i++)
 		donor_lost[i](why);
 	syscall(SYS_write, 2, "uswap: donor lost: ", 19);
@@ -267,27 +288,43 @@ static void lock_release(void)
 }
 
 /*
- * One fetch at a time: the transport's request channel and the returned pages
- * are single-user. Lock order: never wait for this while holding the state
- * lock, nor for the state lock while holding this.
+ * Fetch slots: up to fetch_slots fetches run at once, each owning one slot of
+ * the transport's request channel and landing buffer from tr->fetch until the
+ * pages are mapped. slot_busy is the bitmap; a thread takes the lowest free
+ * bit, so one thread alone always uses slot 0. No TLS and no allocation: this
+ * runs in the SIGBUS handler. Lock order: never wait for a slot while holding
+ * the state lock, nor for the state lock while holding a slot.
  */
-static void fetch_lock_acquire(void)
+static unsigned slot_get(void)
 {
-	if (__atomic_exchange_n(&fetch_lock.v, 1, __ATOMIC_ACQUIRE)) {
-		uint64_t t0 = tick();
+	uint32_t mask = (1u << fetch_slots) - 1;
+	uint32_t v = __atomic_load_n(&slot_busy.v, __ATOMIC_RELAXED);
+	uint64_t t0 = 0;
 
-		do
-			while (__atomic_load_n(&fetch_lock.v, __ATOMIC_RELAXED))
-				_mm_pause();
-		while (__atomic_exchange_n(&fetch_lock.v, 1, __ATOMIC_ACQUIRE));
-		if (swap_timing)
-			stat_add(&stats.v.fetch_wait_ns, now_ns() - t0);
+	for (;;) {
+		uint32_t avail = ~v & mask;
+
+		if (avail) {
+			unsigned s = __builtin_ctz(avail);
+
+			if (__atomic_compare_exchange_n(&slot_busy.v, &v, v | 1u << s, 0,
+							__ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+				if (t0)
+					stat_add(&stats.v.fetch_wait_ns, now_ns() - t0);
+				return s;
+			}
+			continue; /* v was reloaded */
+		}
+		if (!t0)
+			t0 = tick();
+		_mm_pause();
+		v = __atomic_load_n(&slot_busy.v, __ATOMIC_RELAXED);
 	}
 }
 
-static void fetch_lock_release(void)
+static void slot_put(unsigned s)
 {
-	__atomic_store_n(&fetch_lock.v, 0, __ATOMIC_RELEASE);
+	__atomic_fetch_and(&slot_busy.v, ~(1u << s), __ATOMIC_RELEASE);
 }
 
 /* The slot n places after head in a ring; wrap by compare, not divide. */
@@ -320,7 +357,7 @@ static void resident_add(uint32_t p, int hot)
 		fifo[ring_at(cnt.fifo_head, nmain)] = p;
 		nmain++;
 	}
-	cnt.resident++;
+	cnt_add(&cnt.resident, 1);
 	__atomic_store_n(&state[p], RESIDENT, __ATOMIC_RELEASE);
 }
 
@@ -338,7 +375,7 @@ static void stage_oldest(void)
 	uint8_t scratch[PAGE];
 	const uint8_t *src;
 
-	evictions++;
+	__atomic_store_n(&evictions, evictions + 1, __ATOMIC_RELAXED);
 	if (ghost && evictions % GHOST_K == 0 && nprot)
 		demote();
 	/*
@@ -370,11 +407,11 @@ static void stage_oldest(void)
 			return;
 		}
 	}
-	cnt.staged++; /* before resident--: free_budget never reads too much */
-	cnt.resident--;
+	cnt_add(&cnt.staged, 1); /* before resident--: free_budget never reads too much */
+	cnt_add(&cnt.resident, -1);
 	slot_page[s] = v;
 	stage_span++;
-	state[v] = MOVING;
+	set_state(v, MOVING);
 	lock_release();
 	move_page(slot, page_addr(v));
 	src = slot;
@@ -383,7 +420,7 @@ static void stage_oldest(void)
 	if (tr->put(tr_conn, v, src))
 		lost("a put failed");
 	lock_acquire();
-	state[v] = STAGED;
+	__atomic_store_n(&state[v], STAGED, __ATOMIC_RELEASE); /* serve polls it */
 }
 
 /* A fault on a staged page: move it back, no fetch. */
@@ -395,7 +432,7 @@ static void unstage(uint32_t p)
 		s++;
 	move_page(page_addr(p), stage + (size_t)PAGE * s);
 	slot_page[s] = NO_PAGE;
-	cnt.staged--;
+	cnt_add(&cnt.staged, -1);
 	resident_add(p, 1);
 }
 
@@ -431,10 +468,10 @@ static void release(void)
 		unsigned s = (first + i) % STAGE_SLOTS;
 
 		if (slot_page[s] != NO_PAGE) {
-			state[slot_page[s]] = REMOTE;
+			set_state(slot_page[s], REMOTE);
 			if (stamp)
 				stamp[slot_page[s]] = evictions;
-			cnt.staged--;
+			cnt_add(&cnt.staged, -1);
 		}
 		slot_page[s] = ZAPPING;
 	}
@@ -502,10 +539,11 @@ static void publish(uint32_t p, uint64_t t0, uint64_t t1, uint64_t t2)
 {
 	struct rec *rec = rec_cur();
 
-	rec->page = p;
-	rec->t_read = t0;
-	rec->t_evicted = t1;
-	rec->t_fetched = t2;
+	/* The reader is woken through the kernel, which TSan cannot see. */
+	__atomic_store_n(&rec->page, p, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->t_read, t0, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->t_evicted, t1, __ATOMIC_RELAXED);
+	__atomic_store_n(&rec->t_fetched, t2, __ATOMIC_RELAXED);
 	__atomic_store_n(&rec->seq, rec->seq + 1, __ATOMIC_RELEASE);
 }
 
@@ -513,7 +551,7 @@ static void serve(uint32_t p, uint64_t t0)
 {
 	uint32_t pg[MAX_BATCH];
 	const uint8_t *land;
-	unsigned k = 0;
+	unsigned k = 0, slot;
 	int wake, hot = 0;
 	uint64_t t1 = 0, t2 = 0;
 
@@ -552,8 +590,8 @@ static void serve(uint32_t p, uint64_t t0)
 		lock_release();
 		stat_add(&stats.v.victim_hits, 1);
 	} else if (state[p] == ZERO) {
-		state[p] = FETCHING;
-		cnt.fetching++;
+		set_state(p, FETCHING);
+		cnt_add(&cnt.fetching, 1);
 		wake = __atomic_load_n(&evictor_asleep.v, __ATOMIC_RELAXED) && evict_wanted();
 		while (free_budget() < 0)
 			evict_step(1);
@@ -567,7 +605,7 @@ static void serve(uint32_t p, uint64_t t0)
 		map_zero(p);
 		lock_acquire();
 		resident_add(p, 0);
-		cnt.fetching--;
+		cnt_add(&cnt.fetching, -1);
 		lock_release();
 		stat_add(&stats.v.zero_fills, 1);
 	} else {
@@ -581,8 +619,8 @@ static void serve(uint32_t p, uint64_t t0)
 		hot = stamp && stamp[p] && evictions - stamp[p] < ghost_d;
 		/* Claim before evicting: evict_step drops the lock. */
 		for (unsigned j = 0; j < k; j++)
-			state[pg[j]] = FETCHING;
-		cnt.fetching += k;
+			set_state(pg[j], FETCHING);
+		cnt_add(&cnt.fetching, k);
 		/* See evictor_sleep for why this follows the budget change. */
 		wake = __atomic_load_n(&evictor_asleep.v, __ATOMIC_RELAXED) && evict_wanted();
 		while (free_budget() < 0)
@@ -591,12 +629,12 @@ static void serve(uint32_t p, uint64_t t0)
 		lock_release();
 		if (wake && __atomic_exchange_n(&evictor_asleep.v, 0, __ATOMIC_RELAXED))
 			futex(&evictor_asleep.v, FUTEX_WAKE, 1);
-		fetch_lock_acquire();
-		land = tr->fetch(tr_conn, pg, k);
+		slot = slot_get();
+		land = tr->fetch(tr_conn, slot, pg, k);
 		if (!land)
 			lost("a fetch failed");
 		if (hooks.page_in)
-			land = hooks.page_in(pg, k, land);
+			land = hooks.page_in(slot, pg, k, land);
 		t2 = tick();
 		if (swap_timing)
 			publish(p, t0, t1, t2);
@@ -606,11 +644,11 @@ static void serve(uint32_t p, uint64_t t0)
 				;
 			map_run(pg[j], land, j, n);
 		}
-		fetch_lock_release();
+		slot_put(slot);
 		lock_acquire();
 		for (unsigned j = 0; j < k; j++)
 			resident_add(pg[j], !j && hot);
-		cnt.fetching -= k;
+		cnt_add(&cnt.fetching, -(int)k);
 		lock_release();
 	}
 
@@ -658,7 +696,7 @@ void swap_plugin(const char *path)
 {
 	int (*init)(const struct dswap_host *, struct dswap_hooks *);
 	struct dswap_host host = { DSWAP_ABI, npages, stats_now, fwd_stats_now, transport_find, lost_ms,
-		fetch_lock_acquire, fetch_lock_release };
+		fetch_slots, slot_get, slot_put };
 	struct dswap_hooks h = { 0 };
 	void *so = dlopen(path, RTLD_NOW);
 
@@ -949,14 +987,22 @@ void swap_check(unsigned nthreads)
 	/*
 	 * Otherwise a fault could find nothing to evict, every page being
 	 * staged, fetching or pinned: each thread may fetch ahead pages and
-	 * pin pin_pages at once.
+	 * pin pin_pages at once. A thread waiting for a fetch slot already
+	 * holds its pages, so slots add nothing.
 	 */
-	uint64_t need = (uint64_t)reserve + (uint64_t)nthreads * (ahead + pin_pages) + RELEASE_BATCH;
+	uint64_t need;
 
+	if (!nthreads)
+		errx(1, "threads must be at least 1");
+	if (!fetch_slots || fetch_slots > FETCH_SLOTS_MAX)
+		errx(1, "fetch slots must be 1 to %d", FETCH_SLOTS_MAX);
+	need = (uint64_t)reserve + (uint64_t)nthreads * (ahead + pin_pages) + RELEASE_BATCH;
 	pin_threads = nthreads;
 	if ((uint64_t)max_resident < need)
-		errx(1, "-resident must be at least -reserve + -threads * (-ahead + %u pinned) + %d = %llu",
-		     pin_pages, RELEASE_BATCH, (unsigned long long)need);
+		errx(1, "resident pages (-resident, USWAP_RESIDENT) must be at least "
+		     "reserve %u + threads %u * (ahead %u + %u pinned) + %d = %llu",
+		     reserve, nthreads, ahead, pin_pages, RELEASE_BATCH,
+		     (unsigned long long)need);
 }
 
 static pthread_t handler_thread, evictor_thread;

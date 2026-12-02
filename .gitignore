@@ -8,3 +8,4 @@ userspace/plugins/*.so
 userspace/uswap-donor@.service
 userspace/results/
 userspace/test_ntbid
+userspace/*-tsan

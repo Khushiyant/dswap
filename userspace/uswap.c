@@ -14,6 +14,8 @@
  *            this measures the kernel's own swap.
  * -sigbus    no handler thread: the faulting thread serves its own fault.
  * -threads N run the measured phase on N application threads.
+ * -slots N   (with -sigbus) fetches in flight at once (default: -threads, at
+ *            most 8). Needs the donor of this build.
  * -forward   (with -sigbus) send a pure store to a donor page to the donor's
  *            write log instead of fetching it. Increments read first and
  *            never qualify; -store makes writes plain stores. With -threads
@@ -24,7 +26,7 @@
  *            (default 1000; 0 never sleeps), then sleep.
  *
  * Limits: every evicted page is written back, dirty or not; the victim cache
- * holds STAGE_SLOTS pages; one fetch at a time.
+ * holds STAGE_SLOTS pages.
  */
 #include <getopt.h>
 #include <immintrin.h>
@@ -195,10 +197,11 @@ static void *worker(void *arg)
 		}
 		word = (volatile uint64_t *)page_addr(p) + wd;
 		t0 = now_ns();
+		/* Relaxed atomics compile to plain moves; threads share words. */
 		if (plain_store && store) {
-			*word = sv;
+			__atomic_store_n(word, sv, __ATOMIC_RELAXED);
 		} else if (!store)
-			v = *word;
+			v = __atomic_load_n(word, __ATOMIC_RELAXED);
 		else if (nthreads > 1)
 			__atomic_fetch_add(word, 1, __ATOMIC_RELAXED);
 		else
@@ -206,13 +209,18 @@ static void *worker(void *arg)
 		t1 = now_ns();
 		w->lat[i] = t1 - t0;
 		cur = __atomic_load_n(&rec->seq, __ATOMIC_ACQUIRE);
-		if (pairing && cur != seen && rec->page == p) {
+		if (pairing && cur != seen &&
+		    __atomic_load_n(&rec->page, __ATOMIC_RELAXED) == p) {
+			uint64_t rd = __atomic_load_n(&rec->t_read, __ATOMIC_RELAXED);
+			uint64_t ev = __atomic_load_n(&rec->t_evicted, __ATOMIC_RELAXED);
+			uint64_t fe = __atomic_load_n(&rec->t_fetched, __ATOMIC_RELAXED);
+
 			w->pr.n++;
 			w->pr.lat += t1 - t0;
-			w->pr.deliver += rec->t_read - t0;
-			w->pr.evict += rec->t_evicted - rec->t_read;
-			w->pr.fetch += rec->t_fetched - rec->t_evicted;
-			w->pr.resume += t1 - rec->t_fetched;
+			w->pr.deliver += rd - t0;
+			w->pr.evict += ev - rd;
+			w->pr.fetch += fe - ev;
+			w->pr.resume += t1 - fe;
 		}
 		seen = cur;
 		if (job.shadow) {
@@ -316,7 +324,8 @@ static void usage(void)
 		"             [-bw MBIT] (TCP donor only: limit to MBIT Mbit/s, 0 = none; NTB ignores it)\n"
 		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
 		"             [-ahead N] [-reserve N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
-		"             [-sigbus] [-forward] [-store] [-threads N] [-idle US] [-cdf] [-plugin PATH]...\n"
+		"             [-sigbus] [-forward] [-store] [-threads N]\n"
+		"             [-slots N] [-idle US] [-cdf] [-plugin PATH]...\n"
 		"             [-lost-ms MS] [-policy ghost|fifo] [-stats DIR] [-stats-sec N]\n"
 		"       uswap -local [-pages N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
 		"             [-threads N] [-cdf] [-stats DIR] [-stats-sec N]\n");
@@ -345,6 +354,7 @@ int main(int argc, char **argv)
 		{ "cdf",      no_argument,       NULL, 'q' },
 		{ "sigbus",   no_argument,       NULL, 'b' },
 		{ "threads",  required_argument, NULL, 'T' },
+		{ "slots",    required_argument, NULL, 'x' },
 		{ "idle",     required_argument, NULL, 'i' },
 		{ "policy",   required_argument, NULL, 'P' },
 		{ "forward",  no_argument,       NULL, 'F' },
@@ -360,7 +370,8 @@ int main(int argc, char **argv)
 	const char *node = NULL, *plugin[MAX_PLUGINS], *stats_dir = NULL;
 	unsigned nplugin = 0;
 	unsigned ops = 1000000, writes = 30, timeout_s = DONOR_TIMEOUT, stats_sec = 10;
-	int forward = 0, seq = 0, check = 0, cpu = 2, handler_cpu, evictor_cpu, reserve_set = 0, failed, opt;
+	int slots_set = 0, forward = 0, seq = 0, check = 0, cpu = 2;
+	int handler_cpu, evictor_cpu, reserve_set = 0, failed, opt;
 	int app_cpus[MAX_CPUS], used[MAX_CPUS] = { 0 }, ncpu = sysconf(_SC_NPROCESSORS_ONLN), napp = 0;
 
 	swap_timing = 1;
@@ -450,6 +461,10 @@ int main(int argc, char **argv)
 		case 'T':
 			nthreads = parse_uint("-threads", optarg);
 			break;
+		case 'x':
+			fetch_slots = parse_uint("-slots", optarg);
+			slots_set = 1;
+			break;
 		case 'P':
 			if (strcmp(optarg, "fifo") && strcmp(optarg, "ghost"))
 				errx(1, "-policy takes fifo or ghost");
@@ -462,7 +477,7 @@ int main(int argc, char **argv)
 			plain_store = 1;
 			break;
 		case 'i':
-			/* At 0 the donor sleeps after every request; the client never does. */
+			/* 0: neither the donor nor the client ever sleeps. */
 			idle_us = donor_idle_us = parse_uint("-idle", optarg);
 			break;
 		default:
@@ -493,6 +508,16 @@ int main(int argc, char **argv)
 		errx(1, "-forward needs -client -sigbus");
 	if (stats_dir && role == DONOR)
 		errx(1, "-stats needs -client or -local");
+	if (slots_set && !sigbus)
+		errx(1, "-slots needs -sigbus");
+	if (!slots_set) {
+		if (!sigbus)
+			fetch_slots = 1;
+		else if (nthreads < FETCH_SLOTS_MAX)
+			fetch_slots = nthreads;
+		else
+			fetch_slots = FETCH_SLOTS_MAX;
+	}
 	if (role == CLIENT)
 		swap_check(nthreads);
 	if (role == CLIENT && reserve && cpu < 1)

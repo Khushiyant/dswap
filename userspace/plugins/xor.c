@@ -7,7 +7,7 @@
 
 #include "../plugin.h"
 
-static uint8_t in[MAX_BATCH][PAGE]; /* land may be donor-mapped */
+static uint8_t in[FETCH_SLOTS_MAX][MAX_BATCH][PAGE]; /* land may be donor-mapped */
 /* Pages page_out has sent; the rest reach page_in untransformed. */
 static uint8_t *sent;
 
@@ -26,17 +26,18 @@ static const uint8_t *page_out(uint32_t pg, const uint8_t *plain, uint8_t *scrat
 	return scratch;
 }
 
-static const uint8_t *page_in(const uint32_t *pg, unsigned k, const uint8_t *land)
+static const uint8_t *page_in(unsigned slot, const uint32_t *pg, unsigned k,
+			      const uint8_t *land)
 {
 	for (unsigned i = 0; i < k; i++) {
 		const uint8_t *src = land + (size_t)PAGE * i;
 
 		if (sent[pg[i]])
-			xor_page(in[i], src, pg[i]);
+			xor_page(in[slot][i], src, pg[i]);
 		else
-			memcpy(in[i], src, PAGE);
+			memcpy(in[slot][i], src, PAGE);
 	}
-	return in[0];
+	return in[slot][0];
 }
 
 int dswap_plugin_init(const struct dswap_host *host, struct dswap_hooks *hooks)

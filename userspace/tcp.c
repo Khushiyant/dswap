@@ -12,8 +12,10 @@
  *   QUIT   (or EOF)
  *
  * The byte stream orders everything: a GET sees every PUT and FWD sent before
- * it, and forward never declines. One lock covers each outgoing message, and
- * a GET holds it until its reply is in.
+ * it, and forward never declines. One lock covers each outgoing message.
+ * GETs pipeline: the donor answers in order, so a GET takes a ticket when it
+ * is sent, and reads its reply once every earlier one has been read. Several
+ * threads then have a GET in flight at once, each landing in its own slot.
  *
  * Puts are buffered, up to MAX_BATCH messages per system call. The buffer goes
  * out ahead of any other message and on flush, so the stream keeps call order.
@@ -56,8 +58,12 @@ struct tcp_conn {
 	uint8_t *out;
 	unsigned pending;
 	/* Private, so a reply never lands in the swapped region. */
-	uint8_t *land;
+	uint8_t *land; /* fetch_slots * MAX_BATCH pages, one run per slot */
+	size_t land_len;
 	int raw; /* from tcp_try_open: raw-mapped, not malloc'd */
+	/* GET tickets: sent is taken under lock, recvd is the next reply due. */
+	uint32_t sent, recvd;
+	int dead; /* the link failed: waiters give up */
 };
 
 static uint64_t msg(unsigned op, unsigned k, unsigned off, uint32_t page)
@@ -224,7 +230,8 @@ static void *tcp_open(const char *donor, unsigned pages)
 		err(1, "connect %s", donor);
 	tune(sock);
 	c->sock = sock;
-	c->land = mmap(NULL, (size_t)MAX_BATCH * PAGE, PROT_READ | PROT_WRITE,
+	c->land_len = (size_t)fetch_slots * MAX_BATCH * PAGE;
+	c->land = mmap(NULL, c->land_len, PROT_READ | PROT_WRITE,
 		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	c->out = mmap(NULL, (size_t)MAX_BATCH * PUT_LEN, PROT_READ | PROT_WRITE,
 		      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -295,7 +302,8 @@ static void *tcp_try_open(const char *donor, unsigned pages)
 		goto fail;
 	c->sock = sock;
 	c->raw = 1;
-	c->land = raw_map((size_t)MAX_BATCH * PAGE);
+	c->land_len = (size_t)fetch_slots * MAX_BATCH * PAGE;
+	c->land = raw_map(c->land_len);
 	c->out = raw_map((size_t)MAX_BATCH * PUT_LEN);
 	if (!c->land || !c->out ||
 	    send_msg(c, &hello, sizeof(hello), NULL, 0) ||
@@ -315,27 +323,48 @@ static void tcp_close(void *conn)
 	send_msg(c, &quit, sizeof(quit), NULL, 0);
 	close(c->sock);
 	if (c->raw) {
-		syscall(SYS_munmap, c->land, (size_t)MAX_BATCH * PAGE);
+		syscall(SYS_munmap, c->land, c->land_len);
 		syscall(SYS_munmap, c->out, (size_t)MAX_BATCH * PUT_LEN);
 		syscall(SYS_munmap, c, PAGE);
 		return;
 	}
-	munmap(c->land, (size_t)MAX_BATCH * PAGE);
+	munmap(c->land, c->land_len);
 	munmap(c->out, (size_t)MAX_BATCH * PUT_LEN);
 	free(c);
 }
 
-static const uint8_t *tcp_fetch(void *conn, const uint32_t *pg, unsigned k)
+/*
+ * The ticket is taken with the request in the stream, so tickets and replies
+ * are in the same order. Whoever fails marks the link dead: the stream is out
+ * of step, and waiters, who have no timeout of their own, must not wait on it.
+ */
+static const uint8_t *tcp_fetch(void *conn, unsigned slot, const uint32_t *pg, unsigned k)
 {
 	struct tcp_conn *c = conn;
 	uint64_t hdr = msg(GET, k, 0, 0);
-	int r;
+	uint8_t *land = c->land + (size_t)slot * MAX_BATCH * PAGE;
+	uint32_t t;
 
 	take(c);
-	r = send_locked(c, &hdr, sizeof(hdr), pg, k * sizeof(*pg)) ?:
-	    recv_all(c->sock, c->land, (size_t)k * PAGE, 0);
+	if (__atomic_load_n(&c->dead, __ATOMIC_RELAXED) ||
+	    send_locked(c, &hdr, sizeof(hdr), pg, k * sizeof(*pg))) {
+		__atomic_store_n(&c->dead, 1, __ATOMIC_RELAXED);
+		drop(c);
+		return NULL;
+	}
+	t = c->sent++;
 	drop(c);
-	return r < 0 ? NULL : c->land;
+	while (__atomic_load_n(&c->recvd, __ATOMIC_ACQUIRE) != t) {
+		if (__atomic_load_n(&c->dead, __ATOMIC_RELAXED))
+			return NULL;
+		syscall(SYS_sched_yield);
+	}
+	if (recv_all(c->sock, land, (size_t)k * PAGE, 0) < 0) {
+		__atomic_store_n(&c->dead, 1, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	__atomic_store_n(&c->recvd, t + 1, __ATOMIC_RELEASE);
+	return land;
 }
 
 static int tcp_put(void *conn, uint32_t pg, const uint8_t *src)

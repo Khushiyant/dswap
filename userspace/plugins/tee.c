@@ -38,9 +38,9 @@ static void tee_close(void *conn)
 	free(c);
 }
 
-static const uint8_t *tee_fetch(void *conn, const uint32_t *pg, unsigned k)
+static const uint8_t *tee_fetch(void *conn, unsigned slot, const uint32_t *pg, unsigned k)
 {
-	return inner->fetch(((struct tee *)conn)->a, pg, k);
+	return inner->fetch(((struct tee *)conn)->a, slot, pg, k);
 }
 
 static int tee_put(void *conn, uint32_t pg, const uint8_t *src)

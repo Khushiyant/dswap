@@ -14,21 +14,22 @@
  *
  * Struct layouts do not change within one DSWAP_ABI. host->abi is the
  * core's; init must return nonzero if it differs from the DSWAP_ABI the
- * plugin was built with.
+ * plugin was built with. ABI 4: page_in and transport fetch take a slot,
+ * and several fetches run at once.
  *
  * Signal safety: with -sigbus (always in libuswap) page_in and page_out run
  * in the SIGBUS handler on the faulting thread's stack. They must not call
  * malloc or free, take a lock, or touch lazily allocated thread-local
  * storage (__thread variables in dlopen'ed objects are). Allocate everything
- * in dswap_plugin_init. page_out may run on several threads at once; the
- * core serializes page_in.
+ * in dswap_plugin_init. page_out and page_in may run on several threads at
+ * once; page_in never runs twice at once for one slot.
  */
 #ifndef PLUGIN_H
 #define PLUGIN_H
 
 #include "swap.h"
 
-#define DSWAP_ABI 3
+#define DSWAP_ABI 4
 
 struct dswap_hooks {
 	/*
@@ -38,14 +39,20 @@ struct dswap_hooks {
 	 */
 	const uint8_t *(*page_out)(uint32_t pg, const uint8_t *plain, uint8_t *scratch);
 	/*
-	 * Faulting thread, fetch_lock held. pg and land are tr->fetch's: k <=
-	 * MAX_BATCH consecutive pages. Returns k consecutive pages to map.
-	 * land may be donor-written memory (NTB): never transform it in place.
-	 * Pages that never went through page_out (the donor starts out holding
-	 * every page) must be passed through unchanged.
+	 * Faulting thread, owning slot (< host->fetch_slots). pg and land are
+	 * tr->fetch's: k <= MAX_BATCH consecutive pages. Returns k consecutive
+	 * pages to map, valid until the next page_in on the same slot (keep a
+	 * buffer per slot). land may be donor-written memory (NTB): never
+	 * transform it in place. Pages that never went through page_out (the
+	 * donor starts out holding every page) must be passed through unchanged.
 	 */
-	const uint8_t *(*page_in)(const uint32_t *pg, unsigned k, const uint8_t *land);
-	/* Donor lost, process about to exit. May be NULL. As page_in. */
+	const uint8_t *(*page_in)(unsigned slot, const uint32_t *pg, unsigned k,
+				  const uint8_t *land);
+	/*
+	 * Donor lost, process about to exit. May be NULL. Called once, on any
+	 * thread, without a slot, while other threads may be inside page_in.
+	 * Must not call fetch_get: the slot holders never return it.
+	 */
 	void (*donor_lost)(const char *why);
 	/* Called from swap_stop: release what init took. May be NULL. */
 	void (*stop)(void);
@@ -80,12 +87,14 @@ struct dswap_host {
 	/* A transport by name ("ntb" if built in, "tcp"), or NULL. */
 	const struct transport *(*transport)(const char *name);
 	unsigned lost_ms; /* a silent donor is lost after this */
+	unsigned fetch_slots; /* slots 0 .. fetch_slots - 1 */
 	/*
-	 * The lock the core holds from tr->fetch until it has mapped the
-	 * pages. Take it around a fetch whose result you copy at once; hold
-	 * it for nothing else, and never touch the region meanwhile.
+	 * Claim a fetch slot (spins until one is free) for a fetch of your own
+	 * outside the core's, and release it. Hold it for nothing else, and
+	 * never touch the region meanwhile.
 	 */
-	void (*fetch_lock)(void), (*fetch_unlock)(void);
+	unsigned (*fetch_get)(void);
+	void (*fetch_put)(unsigned slot);
 };
 
 /* The one symbol a plugin exports. Returns 0, or nonzero to refuse to run. */

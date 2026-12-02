@@ -156,6 +156,51 @@ static void segment_destroy(sci_local_segment_t seg, sci_map_t map)
 		errx(1, "SCIRemoveSegment: %s (0x%x)", SCIGetErrorString(sci_err), sci_err);
 }
 
+/* Whether any slot has a request not yet served, or the log has entries. */
+static int pending(const struct ctrl *mine, const uint32_t *last, unsigned ns,
+		   uint64_t consumed)
+{
+	for (unsigned s = 0; s < ns; s++)
+		if ((__atomic_load_n(&mine->slot[s].req, __ATOMIC_ACQUIRE) >> REQ_SEQ_SHIFT) !=
+		    last[s])
+			return 1;
+	return mine->log_head != consumed;
+}
+
+/*
+ * Serve one request on slot s. Ordering, for every slot at once: the client's
+ * writes are posted and reach us in order. It writes list[s], sfence, req[s],
+ * so list[] is visible once we see the request; the log entries it appended
+ * (and sfenced) under the swap lock before it claimed the page are visible
+ * once we read log_head after the request, so log_drain runs first. We copy
+ * the pages to the slot's own landing pages, sfence, then write done[s]; the
+ * client reads its pages only after it sees done[s]. A slot has one owner at
+ * a time (the client's slot bitmap, acquire and release), slots share no
+ * word, and the client puts a page before it can be fetched, so the order
+ * of requests on different slots does not matter.
+ */
+static unsigned serve_one(volatile uint8_t *mem, volatile uint8_t *cmem, struct ctrl *mine,
+			  struct ctrl *theirs, unsigned pages, unsigned s,
+			  uint64_t req, uint64_t *consumed)
+{
+	uint32_t seq = req >> REQ_SEQ_SHIFT, k = req >> REQ_K_SHIFT & REQ_K_MASK;
+
+	*consumed = log_drain(mem, mine, theirs, pages, *consumed);
+	if (k == 0 || k > MAX_BATCH)
+		errx(1, "request for %u pages", k);
+	for (uint32_t j = 0; j < k; j++) {
+		uint32_t pg = k == 1 ? (uint32_t)req : mine->slot[s].list[j];
+
+		if (pg >= pages)
+			errx(1, "request for page %u of %u", pg, pages);
+		memcpy((void *)(cmem + loff(s * MAX_BATCH + j)), (const void *)(mem + roff(pg)), PAGE);
+	}
+	_mm_sfence(); /* pages land before the completion word */
+	theirs->done[s].v = seq;
+	_mm_sfence();
+	return k;
+}
+
 static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
 			     unsigned pages, unsigned timeout_s,
 			     sci_local_interrupt_t intr)
@@ -163,62 +208,63 @@ static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
 	struct ctrl *mine = (struct ctrl *)mem, *theirs = (struct ctrl *)cmem;
 	uint64_t deadline = now_ns() + timeout_s * NSEC_PER_SEC;
 	uint64_t idle_ns = (uint64_t)donor_idle_us * 1000, busy = now_ns();
-	uint32_t last = 0;
+	uint32_t last[FETCH_SLOTS_MAX] = { 0 };
 	uint64_t consumed = 0;
-	unsigned spins = 0, pushed = 0;
+	unsigned spins = 0, pushed = 0, ns;
+
+	/* The client says how many slots it uses before its first request. */
+	while (!(ns = __atomic_load_n(&mine->nslots, __ATOMIC_ACQUIRE)) && !mine->quit) {
+		if (++spins % 65536 == 0 && now_ns() > deadline)
+			errx(1, "donor timed out");
+		_mm_pause();
+	}
+	if (ns > FETCH_SLOTS_MAX)
+		errx(1, "client wants %u fetch slots, at most %d", ns, FETCH_SLOTS_MAX);
 
 	while (!mine->quit) {
-		uint64_t req = __atomic_load_n(&mine->req, __ATOMIC_ACQUIRE);
-		uint32_t seq = req >> REQ_SEQ_SHIFT, k = req >> REQ_K_SHIFT & REQ_K_MASK;
+		int served = 0;
 
-		if (seq == last) {
-			if (mine->log_head != consumed) {
-				consumed = log_drain(mem, mine, theirs, pages, consumed);
-				busy = now_ns();
+		for (unsigned s = 0; s < ns; s++) {
+			uint64_t req = __atomic_load_n(&mine->slot[s].req, __ATOMIC_ACQUIRE);
+
+			if ((req >> REQ_SEQ_SHIFT) == last[s])
 				continue;
-			}
-			if (++spins % 65536 == 0 && now_ns() > deadline)
-				errx(1, "donor timed out");
-			if (idle_ns && (spins % 64 || now_ns() - busy < idle_ns)) {
-				_mm_pause();
-				continue;
-			}
-			/*
-			 * A request posted before the flag landed sends no
-			 * interrupt, so re-check in slices while sleeping.
-			 */
-			theirs->sleeping = 1;
-			_mm_mfence();
-			while (!mine->quit && (__atomic_load_n(&mine->req, __ATOMIC_ACQUIRE) >> REQ_SEQ_SHIFT) == last &&
-			       mine->log_head == consumed) {
-				SCIWaitForInterrupt(intr, DONOR_WAKE_MS, 0, &sci_err);
-				if (sci_err != SCI_ERR_OK && sci_err != SCI_ERR_TIMEOUT)
-					errx(1, "SCIWaitForInterrupt: %s (0x%x)",
-					     SCIGetErrorString(sci_err), sci_err);
-				if (now_ns() > deadline)
-					errx(1, "donor timed out");
-			}
-			theirs->sleeping = 0;
-			_mm_sfence();
+			last[s] = req >> REQ_SEQ_SHIFT;
+			pushed += serve_one(mem, cmem, mine, theirs, pages, s, req, &consumed);
+			served = 1;
+		}
+		if (served) {
 			busy = now_ns();
 			continue;
 		}
-		last = seq;
-		/* Entries before the request must be applied first. */
-		consumed = log_drain(mem, mine, theirs, pages, consumed);
-		if (k == 0 || k > MAX_BATCH)
-			errx(1, "request for %u pages", k);
-		for (uint32_t j = 0; j < k; j++) {
-			uint32_t pg = k == 1 ? (uint32_t)req : mine->list[j];
-
-			if (pg >= pages)
-				errx(1, "request for page %u of %u", pg, pages);
-			memcpy((void *)(cmem + loff(j)), (const void *)(mem + roff(pg)), PAGE);
+		if (mine->log_head != consumed) {
+			consumed = log_drain(mem, mine, theirs, pages, consumed);
+			busy = now_ns();
+			continue;
 		}
-		_mm_sfence(); /* pages land before the completion word */
-		theirs->done = seq;
+		if (++spins % 65536 == 0 && now_ns() > deadline)
+			errx(1, "donor timed out");
+		if (!idle_ns || spins % 64 || now_ns() - busy < idle_ns) {
+			_mm_pause();
+			continue;
+		}
+		/*
+		 * A request posted before the flag landed sends no interrupt,
+		 * so re-check in slices while sleeping; sleep only while every
+		 * request word and the log are idle.
+		 */
+		theirs->sleeping = 1;
+		_mm_mfence();
+		while (!mine->quit && !pending(mine, last, ns, consumed)) {
+			SCIWaitForInterrupt(intr, DONOR_WAKE_MS, 0, &sci_err);
+			if (sci_err != SCI_ERR_OK && sci_err != SCI_ERR_TIMEOUT)
+				errx(1, "SCIWaitForInterrupt: %s (0x%x)",
+				     SCIGetErrorString(sci_err), sci_err);
+			if (now_ns() > deadline)
+				errx(1, "donor timed out");
+		}
+		theirs->sleeping = 0;
 		_mm_sfence();
-		pushed += k;
 		busy = now_ns();
 	}
 	log_drain(mem, mine, theirs, pages, consumed);
@@ -248,7 +294,10 @@ int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 		fill(mem + roff(pg), pg, 0);
 
 	connect_retry(sd, &rseg, client_node, seg_id(SEG_CLIENT, me, inst));
-	SCI(cmem = SCIMapRemoteSegment(rseg, &rmap, 0, loff(MAX_BATCH), NULL, 0, &sci_err));
+	if (SCIGetRemoteSegmentSize(rseg) < loff(LAND_PAGES))
+		errx(1, "the client's segment is too small for fabric ABI %u: client too old, rebuild both",
+		     FABRIC_ABI);
+	SCI(cmem = SCIMapRemoteSegment(rseg, &rmap, 0, loff(LAND_PAGES), NULL, 0, &sci_err));
 	SCI(SCICreateInterrupt(sd, &intr, ADAPTER, &intno, NULL, NULL, 0, &sci_err));
 	((struct ctrl *)cmem)->intno = intno;
 	((struct ctrl *)cmem)->abi = FABRIC_ABI;
@@ -295,7 +344,7 @@ void fabric_open(unsigned donor_node, unsigned inst, unsigned pages)
 	SCI(SCIOpen(&fab.sd, 0, &sci_err));
 	lmem = segment_create(fab.sd, &fab.lseg, &fab.lmap,
 			      seg_id(SEG_CLIENT, donor_node, inst), inst,
-			      loff(MAX_BATCH + bg_pages));
+			      loff(LAND_PAGES + bg_pages));
 	fab.lctrl = (struct ctrl *)lmem;
 	fab.land = lmem + loff(0);
 
@@ -318,6 +367,8 @@ void fabric_open(unsigned donor_node, unsigned inst, unsigned pages)
 	if (fab.lctrl->abi != FABRIC_ABI)
 		errx(1, "the donor speaks fabric ABI %llu, this client %u: rebuild both",
 		     (unsigned long long)fab.lctrl->abi, FABRIC_ABI);
+	fab.rctrl->nslots = fetch_slots;
+	_mm_sfence();
 	SCI(SCIConnectInterrupt(fab.sd, &fab.intr, donor_node, ADAPTER, fab.lctrl->intno,
 				SCI_INFINITE_TIMEOUT, 0, &sci_err));
 }
@@ -378,45 +429,85 @@ int dma_vec(sci_dma_queue_t q, unsigned first_slot, const uint32_t *pg,
 }
 
 /*
- * Ask the donor's CPU to write pages pg[] into landing slots 0..k-1. The
- * sleeping flag and our request are posted writes that can cross, so
- * re-trigger if the request is not served in time. -1 after lost_ms.
+ * Wake the donor. One trigger at a time suffices, since the donor then
+ * scans every slot, so a thread that finds another in the call skips it.
+ * A skipped trigger may be followed by a request that lands after the donor
+ * looked; the callers' re-trigger covers that.
  */
-int push_pages(const uint32_t *pg, unsigned k)
+static int trigger(unsigned *counter)
 {
+	if (__atomic_exchange_n(&fab.trig.v, 1, __ATOMIC_ACQUIRE))
+		return 0;
+	SCITriggerInterrupt(fab.intr, 0, &sci_err);
+	__atomic_store_n(&fab.trig.v, 0, __ATOMIC_RELEASE);
+	if (sci_err != SCI_ERR_OK)
+		return -1;
+	__atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+	return 0;
+}
+
+static void mark_dead(void)
+{
+	__atomic_store_n(&fab.dead.v, 1, __ATOMIC_RELAXED);
+}
+
+/* A sampled check shared by the polling loops: 1 if the donor is lost. */
+static int lost_check(uint64_t *start, uint64_t *next)
+{
+	uint64_t now = now_ns();
+
+	if (__atomic_load_n(&fab.dead.v, __ATOMIC_RELAXED))
+		return 1;
+	if (!*start) {
+		*start = *next = now;
+		return 0;
+	}
+	if (now - *start > lost_ns()) {
+		mark_dead();
+		return 1;
+	}
+	if (now - *next > RETRIGGER_NS && fab.lctrl->sleeping) {
+		if (trigger(&fab.retriggers)) {
+			mark_dead();
+			return 1;
+		}
+		*next = now;
+	}
+	return 0;
+}
+
+/*
+ * Ask the donor's CPU to write pages pg[] into slot's landing pages 0..k-1.
+ * The sleeping flag and our request are posted writes that can cross, so
+ * re-trigger if the request is not served in time. -1 after lost_ms, or if
+ * another slot found the donor lost. The caller owns the slot.
+ */
+int push_pages(unsigned slot, const uint32_t *pg, unsigned k)
+{
+	struct ctrl_slot *rs = &fab.rctrl->slot[slot];
 	uint64_t start = 0, next = 0;
+	uint32_t seq;
 	unsigned spins = 0;
 
-	fab.push_seq = (fab.push_seq + 1) & REQ_SEQ_MASK;
+	if (__atomic_load_n(&fab.dead.v, __ATOMIC_RELAXED))
+		return -1;
+	seq = fab.push_seq[slot].v = (fab.push_seq[slot].v + 1) & REQ_SEQ_MASK;
 	if (k == 1) {
-		fab.rctrl->req = (uint64_t)fab.push_seq << REQ_SEQ_SHIFT |
-				 1ull << REQ_K_SHIFT | pg[0];
+		rs->req = (uint64_t)seq << REQ_SEQ_SHIFT | 1ull << REQ_K_SHIFT | pg[0];
 	} else {
 		for (unsigned j = 0; j < k; j++)
-			fab.rctrl->list[j] = pg[j];
+			rs->list[j] = pg[j];
 		_mm_sfence(); /* list lands before the request word */
-		fab.rctrl->req = (uint64_t)fab.push_seq << REQ_SEQ_SHIFT |
-				 (uint64_t)k << REQ_K_SHIFT;
+		rs->req = (uint64_t)seq << REQ_SEQ_SHIFT | (uint64_t)k << REQ_K_SHIFT;
 	}
 	_mm_sfence();
-	if (fab.lctrl->sleeping) {
-		SCI_TRY(SCITriggerInterrupt(fab.intr, 0, &sci_err));
-		fab.triggers++;
+	if (fab.lctrl->sleeping && trigger(&fab.triggers)) {
+		mark_dead();
+		return -1;
 	}
-	while (__atomic_load_n(&fab.lctrl->done, __ATOMIC_ACQUIRE) != fab.push_seq) {
-		if (++spins % 64 == 0) {
-			uint64_t now = now_ns();
-
-			if (!start)
-				start = next = now;
-			else if (now - start > lost_ns())
-				return -1;
-			else if (now - next > RETRIGGER_NS && fab.lctrl->sleeping) {
-				SCI_TRY(SCITriggerInterrupt(fab.intr, 0, &sci_err));
-				fab.retriggers++;
-				next = now;
-			}
-		}
+	while (__atomic_load_n(&fab.lctrl->done[slot].v, __ATOMIC_ACQUIRE) != seq) {
+		if (++spins % 64 == 0 && lost_check(&start, &next))
+			return -1;
 		_mm_pause();
 	}
 	return 0;
@@ -441,19 +532,8 @@ int log_append(uint32_t page, unsigned off, unsigned len, uint64_t value)
 	while (h - __atomic_load_n(&fab.lctrl->log_done, __ATOMIC_ACQUIRE) >= LOG_ENTRIES) {
 		if (!spins)
 			fab.log_full_waits++;
-		if (++spins % 64 == 0) {
-			uint64_t now = now_ns();
-
-			if (!start)
-				start = next = now;
-			else if (now - start > lost_ns())
-				return -1;
-			else if (now - next > RETRIGGER_NS && fab.lctrl->sleeping) {
-				SCI_TRY(SCITriggerInterrupt(fab.intr, 0, &sci_err));
-				fab.retriggers++;
-				next = now;
-			}
-		}
+		if (++spins % 64 == 0 && lost_check(&start, &next))
+			return -1;
 		_mm_pause();
 	}
 	e = (volatile uint64_t *)(fab.rmem + log_off(fab.npages) + h % LOG_ENTRIES * sizeof(struct log_ent));
@@ -477,19 +557,8 @@ int log_sync(uint64_t upto)
 	unsigned spins = 0;
 
 	while (__atomic_load_n(&fab.lctrl->log_done, __ATOMIC_ACQUIRE) < upto) {
-		if (++spins % 64 == 0) {
-			uint64_t now = now_ns();
-
-			if (!start)
-				start = next = now;
-			else if (now - start > lost_ns())
-				return -1;
-			else if (now - next > RETRIGGER_NS && fab.lctrl->sleeping) {
-				SCI_TRY(SCITriggerInterrupt(fab.intr, 0, &sci_err));
-				fab.retriggers++;
-				next = now;
-			}
-		}
+		if (++spins % 64 == 0 && lost_check(&start, &next))
+			return -1;
 		_mm_pause();
 	}
 	return 0;
@@ -523,23 +592,43 @@ static void ntb_close(void *c)
 	fabric_close();
 }
 
-static const uint8_t *ntb_fetch(void *c, const uint32_t *pg, unsigned k)
+/*
+ * One DMA queue serves every slot, one transfer at a time: the holder is
+ * bounded by lost_ms in dma_poll, so waiters need no timeout.
+ */
+static int dma_fetch(unsigned first, const uint32_t *pg, unsigned k)
 {
-	(void)c;
-	/* DMA bypasses the donor's CPU: wait for the log (see try_forward). */
-	if (fetch_dma && log_sync(__atomic_load_n(&fab.log_head, __ATOMIC_ACQUIRE)))
-		return NULL;
-	if (!fetch_dma) {
-		if (push_pages(pg, k))
-			return NULL;
-	} else if (k == 1) {
+	int r;
+
+	while (__atomic_exchange_n(&fab.dma.v, 1, __ATOMIC_ACQUIRE))
+		_mm_pause();
+	if (k == 1)
 		/* A plain transfer is cheaper than a one-element vector. */
-		if (dma_start(fab.dq, pg[0], 0, SCI_FLAG_DMA_READ) || dma_poll(fab.dq))
-			return NULL;
-	} else if (dma_vec(fab.dq, 0, pg, k, SCI_FLAG_DMA_READ)) {
+		r = dma_start(fab.dq, pg[0], first, SCI_FLAG_DMA_READ) ?: dma_poll(fab.dq);
+	else
+		r = dma_vec(fab.dq, first, pg, k, SCI_FLAG_DMA_READ);
+	__atomic_store_n(&fab.dma.v, 0, __ATOMIC_RELEASE);
+	return r;
+}
+
+static const uint8_t *ntb_fetch(void *c, unsigned slot, const uint32_t *pg, unsigned k)
+{
+	int r;
+
+	(void)c;
+	if (__atomic_load_n(&fab.dead.v, __ATOMIC_RELAXED))
+		return NULL;
+	/* DMA bypasses the donor's CPU: wait for the log (see try_forward). */
+	if (fetch_dma)
+		r = log_sync(__atomic_load_n(&fab.log_head, __ATOMIC_ACQUIRE)) ?:
+		    dma_fetch(slot * MAX_BATCH, pg, k);
+	else
+		r = push_pages(slot, pg, k);
+	if (r) {
+		mark_dead();
 		return NULL;
 	}
-	return (const uint8_t *)fab.land;
+	return (const uint8_t *)landing(slot * MAX_BATCH);
 }
 
 /* The mapping outlives a dead donor; the next fetch finds out. */

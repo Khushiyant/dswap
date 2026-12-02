@@ -2,6 +2,7 @@ DIS    ?= /opt/DIS
 PREFIX ?= /usr/local
 CFLAGS ?= -O2 -g
 ASAN    = -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+TSAN    = -O1 -fsanitize=thread -fno-omit-frame-pointer
 
 # SISCI=0 builds uswap and libuswap.so with the tcp transport only.
 SISCI  ?= 1
@@ -44,6 +45,10 @@ $(TOOLS:=-asan): %-asan: %.c $(FABRIC) tcp.c util.c transport.h
 libuswap.so: preload.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c transport.h
 	$(CC) $(ALL_CFLAGS) -fPIC -shared -fvisibility=hidden -ftls-model=initial-exec $(ALL_LDFLAGS) preload.c swap.c pin.c prom.c $(SRC) $(LDLIBS) -o $@
 
+# ThreadSanitizer build of uswap, for check-tsan.
+uswap-tsan: uswap.c swap.c pin.c prom.c swap.h emul.h $(FABRIC) tcp.c util.c transport.h
+	$(CC) $(ALL_CFLAGS) $(TSAN) $(ALL_LDFLAGS) uswap.c swap.c pin.c prom.c $(SRC) $(LDLIBS) -o $@
+
 apps: apps.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread $(LDFLAGS) $< -lm -o $@
 
@@ -68,6 +73,11 @@ test-ntbid: test_ntbid
 check: uswap libuswap.so apps plugins/xor.so plugins/tee.so
 	./check.sh
 
+# The same checks under ThreadSanitizer; the libuswap steps run uninstrumented.
+# setarch -R: TSan aborts on "unexpected memory mapping" with ASLR on.
+check-tsan: uswap-tsan uswap libuswap.so apps plugins/xor.so plugins/tee.so
+	USWAP=./uswap-tsan setarch $(shell uname -m) -R ./check.sh
+
 install: $(TOOLS) uffdbench libuswap.so
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 $(TOOLS) uffdbench $(DESTDIR)$(PREFIX)/bin
@@ -80,6 +90,6 @@ install: $(TOOLS) uffdbench libuswap.so
 	install -m 644 uswap-donor@.service $(DESTDIR)$(PREFIX)/lib/systemd/system
 
 clean:
-	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) apps libuswap.so plugins/xor.so plugins/tee.so test_emul test_ntbid uswap-donor@.service
+	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) uswap-tsan apps libuswap.so plugins/xor.so plugins/tee.so test_emul test_ntbid uswap-donor@.service
 
-.PHONY: all install clean test-emul test-ntbid check
+.PHONY: all install clean test-emul test-ntbid check check-tsan

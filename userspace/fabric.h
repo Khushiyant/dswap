@@ -5,8 +5,9 @@
  * A donor exports a segment of pages; a client maps it over the NTB and can
  * ask the donor's CPU to push pages back. Page 0 of each segment holds a
  * struct ctrl. Donor segment: pages [1, pages] hold data, then bg_pages of
- * background traffic. Client segment: pages [1, MAX_BATCH] are landing slots,
- * then bg_pages as a background source. Only pagebench sets bg_pages.
+ * background traffic. Client segment: pages [1, LAND_PAGES] are landing pages,
+ * MAX_BATCH per fetch slot (slot s from page s * MAX_BATCH), then bg_pages as
+ * a background source, after the last slot's. Only pagebench sets bg_pages.
  *
  * An idle donor sleeps in SCIWaitForInterrupt. It sets ctrl.sleeping in the
  * client segment first and the client triggers its interrupt after each
@@ -27,7 +28,7 @@
 
 #define ADAPTER       0
 /* Bumped when the layout of either segment changes. */
-#define FABRIC_ABI    1
+#define FABRIC_ABI    2
 /* One forwarded store: the low len bytes of value go to byte off of page. */
 struct log_ent {
 	uint32_t seq; /* index + 1, to catch a broken ordering */
@@ -44,7 +45,12 @@ _Static_assert(sizeof(struct log_ent) == 24, "log_append packs three words by ha
  * A request is seq << REQ_SEQ_SHIFT | k << REQ_K_SHIFT | page. One page fits
  * in the word, so the donor need not read list[] back across the NTB; k > 1
  * takes its pages from list[]. The sequence wraps and is compared masked;
- * requests are serialized, so neighbouring sequences always differ.
+ * requests on one slot are serialized, so neighbouring sequences always
+ * differ.
+ *
+ * Each fetch slot (transport.h) has its own request word, list, completion
+ * word and landing pages (MAX_BATCH of them, from page slot * MAX_BATCH), and
+ * no two slots share a cache line or a word. The donor serves them in turn.
  */
 #define REQ_K_SHIFT   32
 #define REQ_SEQ_SHIFT 37
@@ -52,28 +58,45 @@ _Static_assert(sizeof(struct log_ent) == 24, "log_append packs three words by ha
 #define REQ_SEQ_MASK  ((1ull << (64 - REQ_SEQ_SHIFT)) - 1)
 _Static_assert(MAX_BATCH <= REQ_K_MASK, "k does not fit the request word");
 
-/* One cache line per field, so a write never disturbs a poll of another. */
+#define LAND_PAGES (FETCH_SLOTS_MAX * MAX_BATCH)
+
+struct ctrl_slot {
+	volatile uint64_t req;   /* donor: request, see REQ_* */
+	char pad[56];
+	volatile uint32_t list[MAX_BATCH]; /* donor: pages when k > 1 */
+};
+struct ctrl_word {
+	volatile uint64_t v;
+} __attribute__((aligned(64)));
+
+/*
+ * One cache line per field (the segment is page-aligned), so a write never
+ * disturbs a poll of another. A comment says whose segment holds the field;
+ * the other side writes it.
+ */
 struct ctrl {
 	volatile uint64_t abi;   /* client: donor's FABRIC_ABI, before ready */
 	char padabi[56];
-	volatile uint64_t req;   /* donor: request, see REQ_* */
-	char pad0[56];
+	volatile uint64_t nslots; /* donor: client's fetch_slots, before a request */
+	char padns[56];
 	volatile uint64_t quit;  /* donor: client is done */
 	char pad1[56];
-	volatile uint64_t done;  /* client: last served seq */
-	char pad2[56];
 	volatile uint64_t ready; /* client: donor has mapped it */
 	char pad3[56];
 	volatile uint64_t sleeping; /* client: donor awaits interrupt */
 	char pad4[56];
 	volatile uint32_t intno; /* client: donor's irq, before ready */
 	char pad5[60];
-	volatile uint32_t list[MAX_BATCH]; /* donor: pages when k > 1 */
 	volatile uint64_t log_head; /* donor: entries appended */
 	char pad6[56];
 	volatile uint64_t log_done; /* client: entries applied */
 	char pad7[56];
+	struct ctrl_slot slot[FETCH_SLOTS_MAX];
+	struct ctrl_word done[FETCH_SLOTS_MAX]; /* client: last served seq */
 };
+_Static_assert(sizeof(struct ctrl_slot) == 128, "a slot is two cache lines");
+_Static_assert(sizeof(struct ctrl_word) == 64, "a word is one cache line");
+_Static_assert(sizeof(struct ctrl) == 2048, "the on-wire layout of FABRIC_ABI 2");
 
 extern __thread sci_error_t sci_err;
 
@@ -108,7 +131,11 @@ struct fabric {
 	struct ctrl *rctrl, *lctrl;
 	sci_remote_interrupt_t intr; /* the donor's, triggered to wake it */
 	unsigned npages;
-	uint32_t push_seq;
+	/* Each word is a cache line of its own (aligned in struct ctrl_word). */
+	struct ctrl_word push_seq[FETCH_SLOTS_MAX]; /* v: last seq, per slot */
+	struct ctrl_word dead;   /* v: the donor was lost, fail every fetch */
+	struct ctrl_word trig;   /* v: a thread is triggering the donor */
+	struct ctrl_word dma;    /* v: the DMA queue is in use */
 	unsigned triggers, retriggers;
 	uint64_t log_head; /* entries appended; written under the swap lock */
 	uint64_t log_full_waits;
@@ -143,12 +170,17 @@ int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 void fabric_open(unsigned donor_node, unsigned inst, unsigned pages);
 void fabric_close(void);
 
-/* Return 0, or -1 if the donor is lost (error, or no answer in lost_ms). */
+/* These and push_pages return 0, or -1 if the donor is lost. */
 int dma_start(sci_dma_queue_t q, uint64_t pg, unsigned slot, unsigned flags);
 int dma_poll(sci_dma_queue_t q);
 int dma_vec(sci_dma_queue_t q, unsigned first_slot, const uint32_t *pg,
 	    unsigned k, unsigned flags);
-int push_pages(const uint32_t *pg, unsigned k);
+/*
+ * Asks the donor to push pg[0..k) into the slot's landing pages, from page
+ * slot * MAX_BATCH; the caller owns the slot. -1 on an error or no answer in
+ * lost_ms.
+ */
+int push_pages(unsigned slot, const uint32_t *pg, unsigned k);
 /* 1 appended, 0 declined (the donor sleeps), -1 lost */
 int log_append(uint32_t page, unsigned off, unsigned len, uint64_t value);
 int log_sync(uint64_t upto);

@@ -16,6 +16,7 @@
 
 #define PAGE          4096
 #define MAX_BATCH     16
+#define FETCH_SLOTS_MAX 8 /* fetches in flight, see fetch_slots */
 #define DONOR_TIMEOUT 600 /* seconds */
 #define NSEC_PER_SEC  1000000000ull
 #define IDLE_US       1000 /* spin time before a server thread sleeps */
@@ -28,9 +29,12 @@ struct transport {
 	void (*close)(void *c);
 	/*
 	 * Fetches k <= MAX_BATCH pages, returned as k consecutive pages valid
-	 * until the next fetch. Caller holds fetch_lock. NULL: donor lost.
+	 * until the next fetch on the same slot. slot < fetch_slots names one
+	 * of the fetches that may be in flight: the caller owns it from the
+	 * call until it has used the pages, and never shares it. Different
+	 * slots run on different threads at once. NULL: donor lost.
 	 */
-	const uint8_t *(*fetch)(void *c, const uint32_t *pg, unsigned k);
+	const uint8_t *(*fetch)(void *c, unsigned slot, const uint32_t *pg, unsigned k);
 	/* Writes one evicted page; any thread, no lock. 0, or -1: lost. */
 	int (*put)(void *c, uint32_t pg, const uint8_t *src);
 	/* Make every earlier put visible to later fetches. 0, or -1: lost. */
@@ -55,6 +59,12 @@ extern void *tr_conn; /* what tr->open returned */
 extern const struct transport ntb, tcp; /* ntb exists only with SISCI */
 /* A donor silent this long is lost. Set before tr->open. */
 extern unsigned lost_ms;
+/*
+ * Fetches in flight at once, 1 to FETCH_SLOTS_MAX. Set before tr->open, which
+ * sizes its buffers and tells the donor. swap_check only validates it; uswap
+ * and libuswap set it.
+ */
+extern unsigned fetch_slots;
 extern unsigned donor_bw_mbit; /* TCP donor limit in Mbit/s; 0 = none */
 extern unsigned donor_idle_us; /* NTB donor spins this long, then sleeps */
 

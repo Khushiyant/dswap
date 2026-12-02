@@ -121,7 +121,7 @@ static const volatile uint8_t *dma_pull_multi(const uint32_t *pg, unsigned k)
 
 static const volatile uint8_t *remote_push(const uint32_t *pg, unsigned k)
 {
-	LOST(push_pages(pg, k));
+	LOST(push_pages(0, pg, k));
 	return fab.land;
 }
 
@@ -201,11 +201,11 @@ static void *background(void *cpu)
 		pg[j] = fab.npages + j;
 	while (!__atomic_load_n(&bg_stop, __ATOMIC_RELAXED)) {
 		if (bg_dma) {
-			LOST(dma_vec(bgq, MAX_BATCH, pg, BG_PAGES, 0));
+			LOST(dma_vec(bgq, LAND_PAGES, pg, BG_PAGES, 0));
 		} else {
 			for (unsigned j = 0; j < BG_PAGES; j++)
 				memcpy((void *)rpage(pg[j]),
-				       (const void *)landing(MAX_BATCH + j), PAGE);
+				       (const void *)landing(LAND_PAGES + j), PAGE);
 			_mm_sfence();
 		}
 		bg_bytes += BG_PAGES * PAGE;

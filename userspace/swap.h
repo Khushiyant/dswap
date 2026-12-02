@@ -20,9 +20,9 @@ _Static_assert(sizeof(struct stats) % 8 == 0, "struct stats is all uint64_t");
 
 /*
  * Timestamps of the latest fault, kept only with swap_timing. The server
- * stores them before mapping the page, so the woken application sees them
- * once seq changes; it cannot fault again, and so cannot make the server
- * rewrite them, before it has read them.
+ * stores them (relaxed atomics) before mapping the page, so the woken
+ * application sees them once seq changes; it cannot fault again, and so
+ * cannot make the server rewrite them, before it has read them.
  */
 struct rec {
 	uint64_t seq, page, t_read, t_evicted, t_fetched;
@@ -45,7 +45,12 @@ extern int zero_start;
 /* Before swap_start: time faults (*_ns stats, lock waits, struct rec). */
 extern int swap_timing;
 
-/* Exits if max_resident is too small for reserve, ahead, pins, nthreads. */
+/*
+ * Exits if max_resident is too small for reserve, ahead, pins and nthreads,
+ * or fetch_slots is out of range. Slots add nothing to the budget. Set
+ * fetch_slots (transport.h) first: more than 1 only helps with sigbus, where
+ * every faulting thread fetches; with a handler thread it is 1.
+ */
 void swap_check(unsigned nthreads);
 
 /*

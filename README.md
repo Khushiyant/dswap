@@ -92,6 +92,7 @@ script.
 | `USWAP_CPU` | 2 | CPU of the main thread; the evictor runs on the one below |
 | `USWAP_APP_CPUS` | | `rest` lets threads use every CPU but the evictor's |
 | `USWAP_THREADS` | 1 | threads that may make guarded system calls at once |
+| `USWAP_FETCH_SLOTS` | CPUs, at most 8 | faults fetched at once (SIGBUS mode only; 1 with a handler thread) |
 | `USWAP_LOST_MS` | 1000 | silence after which the donor counts as lost |
 | `USWAP_MIN` | 1 MiB | smallest `malloc` placed in the region |
 | `USWAP_MMAP_MIN` | 64 KiB | smallest anonymous `mmap` placed in the region |
@@ -112,7 +113,7 @@ A plugin is a shared object that includes `<dswap/plugin.h>` and can
 transform pages on their way to and from the donor, or wrap the transport to
 see every fetch and put. `plugins/xor.c` and `plugins/tee.c` are examples.
 `page_in` and `page_out` run in the SIGBUS handler, so they must not allocate
-or take locks.
+or take locks, and may run on several threads at once, one per fetch slot.
 
 ## Kernel module
 
