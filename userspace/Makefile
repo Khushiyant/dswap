@@ -78,13 +78,28 @@ test_ntbid: test_ntbid.c ntbid.h
 test-ntbid: test_ntbid
 	./test_ntbid
 
+# Pure functions of ring.h, run with threads over plain memory; needs neither
+# SISCI nor Linux, only x86 (the sfence, the crc32c instruction).
+test_ring: test_ring.c ring.h transport.h
+	$(CC) -O1 -g -Wall -Wextra -pthread test_ring.c -o $@
+
+test_ring-tsan: test_ring.c ring.h transport.h
+	$(CC) $(TSAN) -g -Wall -Wextra -pthread test_ring.c -o $@
+
+test-ring: test_ring
+	./test_ring
+
+# setarch -R: see check-tsan.
+test-ring-tsan: test_ring-tsan
+	setarch $(shell uname -m) -R ./test_ring-tsan
+
 # One Linux machine, no fabric: tcp transport over loopback.
-check: uswap libuswap.so apps plugins/xor.so plugins/tee.so
+check: uswap libuswap.so apps plugins/xor.so plugins/tee.so test-ring
 	RDMA=$(RDMA) ./check.sh
 
 # The same checks under ThreadSanitizer; the libuswap steps run uninstrumented.
 # setarch -R: TSan aborts on "unexpected memory mapping" with ASLR on.
-check-tsan: uswap-tsan uswap libuswap.so apps plugins/xor.so plugins/tee.so
+check-tsan: uswap-tsan uswap libuswap.so apps plugins/xor.so plugins/tee.so test-ring-tsan
 	RDMA=$(RDMA) USWAP=./uswap-tsan setarch $(shell uname -m) -R ./check.sh
 
 install: $(TOOLS) uffdbench libuswap.so
@@ -99,6 +114,6 @@ install: $(TOOLS) uffdbench libuswap.so
 	install -m 644 uswap-donor@.service $(DESTDIR)$(PREFIX)/lib/systemd/system
 
 clean:
-	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) uswap-tsan apps libuswap.so plugins/xor.so plugins/tee.so test_emul test_ntbid uswap-donor@.service
+	rm -f $(TOOLS) uffdbench $(TOOLS:=-asan) uswap-tsan apps libuswap.so plugins/xor.so plugins/tee.so test_emul test_ntbid test_ring test_ring-tsan uswap-donor@.service
 
-.PHONY: all install clean test-emul test-ntbid check check-tsan
+.PHONY: all install clean test-emul test-ntbid test-ring test-ring-tsan check check-tsan
