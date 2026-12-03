@@ -238,6 +238,7 @@ struct fabric {
 	uint64_t token; /* ctrl.token, which the donor's quit must match */
 	int sisci; /* holds a reference on the process's SISCI */
 	int lavail; /* the landing segment is available: a donor may be serving us */
+	int closing; /* teardown has begun: segment events no longer matter */
 	struct ring_map rm; /* ring mode: where we put; rm.ring.slot is NULL otherwise */
 	struct ring_tx *tx; /* ring mode: the ring our puts go to, &own_tx in the core */
 	struct ring_tx own_tx;

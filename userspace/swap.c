@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <sys/ucontext.h>
@@ -236,9 +237,10 @@ static void __attribute__((noreturn)) lost(const char *why)
 			_mm_pause();
 	for (unsigned i = 0; i < nlost; i++)
 		donor_lost[i](why);
-	syscall(SYS_write, 2, "uswap: donor lost: ", 19);
-	syscall(SYS_write, 2, why, strlen(why));
-	syscall(SYS_write, 2, "\n", 1);
+	/* One writev, so that another thread's line does not land in the middle. */
+	struct iovec v[3] = { { "uswap: donor lost: ", 19 }, { (void *)why, strlen(why) }, { "\n", 1 } };
+
+	syscall(SYS_writev, 2, v, 3);
 	syscall(SYS_exit_group, 1);
 	__builtin_unreachable();
 }

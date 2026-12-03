@@ -141,16 +141,21 @@ static void ring_catch_up(struct donor *d, uint64_t upto)
 			     (unsigned long long)d->rnext);
 }
 
-/* Connects to a segment, retrying for limit_ns. Returns the SISCI error. */
+/*
+ * Connects to a segment, retrying for limit_ns. Returns the SISCI error. With
+ * a callback, SISCI calls it on a thread of its own for the connection's
+ * events, until it returns SCI_CALLBACK_CANCEL.
+ */
 static sci_error_t connect_try(sci_desc_t sd, sci_remote_segment_t *seg,
-			       unsigned node, unsigned id, uint64_t limit_ns)
+			       unsigned node, unsigned id, uint64_t limit_ns,
+			       sci_cb_remote_segment_t cb, void *arg)
 {
 	uint64_t start = now_ns();
 	sci_error_t e;
 
 	for (;;) {
-		SCIConnectSegment(sd, seg, node, id, ADAPTER, NULL, NULL,
-				  SCI_INFINITE_TIMEOUT, 0, &e);
+		SCIConnectSegment(sd, seg, node, id, ADAPTER, cb, arg,
+				  SCI_INFINITE_TIMEOUT, cb ? SCI_FLAG_USE_CALLBACK : 0, &e);
 		if (e == SCI_ERR_OK || now_ns() - start > limit_ns)
 			return e;
 		usleep(100000);
@@ -160,7 +165,7 @@ static sci_error_t connect_try(sci_desc_t sd, sci_remote_segment_t *seg,
 void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg,
 			  unsigned node, unsigned id)
 {
-	if (connect_try(sd, seg, node, id, OPEN_NS) != SCI_ERR_OK)
+	if (connect_try(sd, seg, node, id, OPEN_NS, NULL, NULL) != SCI_ERR_OK)
 		errx(1, "no segment 0x%x on node %u after %u s", id, node,
 		     (unsigned)(OPEN_NS / NSEC_PER_SEC));
 }
@@ -571,6 +576,66 @@ static uint64_t new_token(void)
 
 #define WARN(f, fmt, ...) warnx("ntb %u:%u: " fmt, (f)->node, (f)->inst, ##__VA_ARGS__)
 
+static void mark_dead(struct fabric *f)
+{
+	__atomic_store_n(&f->dead.v, 1, __ATOMIC_RELEASE);
+}
+
+static const char *cb_name(sci_segment_cb_reason_t r)
+{
+	switch (r) {
+	case SCI_CB_DISCONNECT: return "disconnect";
+	case SCI_CB_NOT_OPERATIONAL: return "link not operational";
+	case SCI_CB_OPERATIONAL: return "link operational again";
+	case SCI_CB_LOST: return "session lost";
+	case SCI_CB_FATAL: return "fatal adapter error";
+	default: return "other";
+	}
+}
+
+/*
+ * Session control for the connection to a donor: SISCI calls this, on a thread
+ * of its own, when the donor's segment goes away (its process died or let go)
+ * or the link to its node is lost. That marks the connection dead, so the next
+ * put, flush or fetch fails at once, not after lost_ms; the acknowledgement
+ * with its timeout stays the authority, for a donor that stops serving with its
+ * segment in place. Only atomic stores to f, no waiting and no SISCI call: the
+ * SIGBUS path reads dead the same way and nothing here can block it. A link that
+ * is down and may come back (NOT_OPERATIONAL) is reported but left to the timeout.
+ * Teardown ignores events, since our own disconnect is one, and frees f only
+ * after SCIDisconnectSegment, which ends the callbacks.
+ */
+static sci_callback_action_t seg_event(void *arg, sci_remote_segment_t seg,
+				       sci_segment_cb_reason_t reason, sci_error_t status)
+{
+	struct fabric *f = arg;
+	char msg[128];
+	int n;
+
+	(void)seg;
+	(void)status;
+	if (__atomic_load_n(&f->closing, __ATOMIC_ACQUIRE))
+		return SCI_CALLBACK_CANCEL;
+	switch (reason) {
+	case SCI_CB_DISCONNECT:
+	case SCI_CB_LOST:
+	case SCI_CB_FATAL:
+		if (!__atomic_load_n(&f->dead.v, __ATOMIC_RELAXED)) {
+			mark_dead(f);
+			/* One write, so that it does not split the line of lost(), which another thread may be writing. */
+			n = snprintf(msg, sizeof(msg), "uswap: ntb %u:%u: segment event: %s, the donor is lost\n",
+				     f->node, f->inst, cb_name(reason));
+			(void)!write(2, msg, n);
+		}
+		return SCI_CALLBACK_CANCEL;
+	case SCI_CB_CONNECT: /* not delivered for a remote segment, says sisci_types.h; seen on close */
+		return SCI_CALLBACK_CONTINUE;
+	default:
+		WARN(f, "segment event: %s (%d)", cb_name(reason), (int)reason);
+		return SCI_CALLBACK_CONTINUE;
+	}
+}
+
 /*
  * Releases whatever f holds, best effort: a handle is NULL until it exists.
  * Tells a donor that may be serving us to quit, and wakes it in case it
@@ -594,6 +659,7 @@ static int fabric_teardown(struct fabric *f, uint64_t drop_ns)
 		}                                                            \
 	} while (0)
 
+	__atomic_store_n(&f->closing, 1, __ATOMIC_RELEASE);
 	if (f->rctrl && f->lavail) {
 		f->rctrl->quit = f->token;
 		_mm_sfence();
@@ -730,7 +796,7 @@ static struct fabric *fabric_connect(unsigned donor_node, unsigned inst, unsigne
 	f->lctrl->token = f->token;
 
 	e = connect_try(f->sd, &f->rseg, donor_node, seg_id(SEG_DONOR, me, inst),
-			time_left(deadline));
+			time_left(deadline), seg_event, f);
 	if (e != SCI_ERR_OK) {
 		f->rseg = NULL;
 		return refuse(f, soft, "ntb %u:%u: no donor segment 0x%x after %.1f s: %s (0x%x)",
@@ -884,11 +950,6 @@ static int trigger(struct fabric *f, unsigned *counter)
 		return -1;
 	__atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
 	return 0;
-}
-
-static void mark_dead(struct fabric *f)
-{
-	__atomic_store_n(&f->dead.v, 1, __ATOMIC_RELAXED);
 }
 
 /* A sampled check shared by the polling loops: 1 if the donor is lost. */
@@ -1246,7 +1307,8 @@ static const uint8_t *ntb_fetch(void *c, unsigned slot, const uint32_t *pg, unsi
 /*
  * Direct: a posted write into the donor's page; the put and a later fetch
  * request travel the same path, so they arrive in order. Ring mode: the
- * next slot, and -1 once the donor is lost.
+ * next slot. Either way -1 once the donor is lost, so a connection that is
+ * only written to (a replica) is found out too.
  */
 static int ntb_put(void *c, uint32_t pg, const uint8_t *src)
 {
@@ -1254,6 +1316,8 @@ static int ntb_put(void *c, uint32_t pg, const uint8_t *src)
 
 	if (f->tx)
 		return ring_tx_put(f->tx, pg, src, RING_DST_ALL);
+	if (__atomic_load_n(&f->dead.v, __ATOMIC_RELAXED))
+		return -1;
 	memcpy((void *)rpage(f, pg), src, PAGE);
 	_mm_sfence();
 	return 0;
@@ -1265,6 +1329,8 @@ static int ntb_flush(void *c)
 
 	if (f->tx)
 		return ring_tx_flush(f->tx);
+	if (__atomic_load_n(&f->dead.v, __ATOMIC_RELAXED))
+		return -1;
 	/* A DMA fetch is not ordered behind CPU writes; this read is. */
 	if (fetch_dma)
 		pio_flush(f, 0);
