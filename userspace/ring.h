@@ -4,16 +4,20 @@
  * SISCI here, like ntbid.h, so the unit test (test_ring.c) can include it and
  * run threads over plain memory.
  *
- * A slot is a 64-byte header and a page. The writer stores the header and the
- * page, sfence, and only then the header's seq, so a reader that sees the seq
- * it expects finds everything behind it. Slots are numbered from seq 1, and
- * seq s lives in slot (s - 1) % n of the ring, so a seq of 0 is a slot never
- * written. One writer owns a ring and numbers its slots; any number of readers
- * may read it (a multicast group delivers one writer's slots to every member).
- * The ring does no flow control: the writer must not write seq s until every
- * reader has consumed seq s - n, which ring_room checks against the lowest
- * acknowledged seq. A reader that was lapped anyway finds a seq above the one
- * it wants, and ring_consume reports it.
+ * A slot is a 64-byte header and a page, guarded like a seqlock. To rewrite a
+ * slot the writer first stores its seq as 0, sfence, then the header and the
+ * page, sfence, and only then the new seq. A reader that sees the seq it
+ * expects before its copy and the same seq after it has read a slot no write
+ * touched in between; a seq of 0 means a write in progress. Slots are numbered
+ * from seq 1, and seq s lives in slot (s - 1) % n of the ring, so a seq of 0
+ * is a slot never written or being rewritten. One writer owns a ring and
+ * numbers its slots; any number of readers may read it (a multicast group
+ * delivers one writer's slots to every member). The ring does no flow control:
+ * the writer must not write seq s until every reader has consumed seq s - n,
+ * which ring_room checks against the lowest acknowledged seq. A reader the
+ * writer lapped anyway gets RING_OVERRUN, or finds the slot at 0 and waits
+ * until the new seq lands and then gets RING_OVERRUN; it never applies a torn
+ * page, though a copy it abandoned may have left garbage in its page.
  *
  * Lanes: a segment may hold several rings (lanes) end to end, one per writer,
  * each with its own seq space; ring_lane carves them. A lane is a whole
@@ -33,8 +37,6 @@
 enum {
 	RING_PUT = 1,   /* copy data to page */
 	RING_NOP,       /* no data: moves the seq on */
-	RING_FILL,      /* reserved: ring_consume rejects it for now */
-	RING_STORE,     /* reserved, likewise */
 };
 #define RING_DST_ALL 0xffffu /* every member applies the slot */
 
@@ -102,8 +104,9 @@ static inline uint32_t ring_sum(const void *page)
 }
 
 /*
- * Writes slot seq: header and data, sfence, seq, sfence (the second pushes the
- * write buffers out, so a reader sees it soon). src is a page, or NULL for
+ * Writes slot seq: seq 0 (the slot is being rewritten), sfence, header and
+ * data, sfence, seq, sfence (the last pushes the write buffers out, so a reader
+ * sees it soon). src is a page, or NULL for
  * RING_NOP; sum asks for a checksum. The caller numbers the slots and has made
  * room. r may be mapped write-combining: the sfence is what orders it.
  */
@@ -112,6 +115,8 @@ static inline void ring_put(const struct ring *r, uint64_t seq, unsigned kind, u
 {
 	struct ring_slot *s = ring_at(r, seq);
 
+	__atomic_store_n(&s->seq, 0, __ATOMIC_RELAXED);
+	_mm_sfence();
 	s->page = page;
 	s->kind = kind;
 	s->dst = dst;
@@ -140,10 +145,11 @@ enum {
  * me applies a RING_PUT whose dst is RING_DST_ALL or me, copying it to page
  * region + page * PAGE; other slots are passed over. Returns the slots passed,
  * 0 if the next is not there yet, or RING_OVERRUN or RING_BAD with *next at the
- * slot that failed. The seq is read before the slot and again after the copy,
- * so a slot overwritten meanwhile is an overrun, never a torn page applied
- * silently; the page it was copied to is then garbage, and the caller must
- * treat the region as lost.
+ * slot that failed. The seq is read before the slot and again after the copy
+ * (behind an acquire fence). The writer zeroes it before it touches the slot,
+ * so a slot overwritten, finished or not, shows a different seq the second
+ * time: an overrun, never a torn page applied silently. The page it was
+ * copied to is then garbage, and the caller must treat the region as lost.
  */
 static inline int ring_consume(const struct ring *r, uint64_t *next, uint64_t upto, unsigned burst,
 			       unsigned me, uint8_t *region, unsigned pages)
@@ -168,6 +174,7 @@ static inline int ring_consume(const struct ring *r, uint64_t *next, uint64_t up
 		apply = kind == RING_PUT && (dst == RING_DST_ALL || dst == me);
 		if (apply && page < pages)
 			memcpy(region + (size_t)page * PAGE, s->data, PAGE);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		if (__atomic_load_n(&s->seq, __ATOMIC_ACQUIRE) != seq)
 			return RING_OVERRUN;
 		if (kind != RING_PUT && kind != RING_NOP)

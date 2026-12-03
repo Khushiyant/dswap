@@ -253,7 +253,7 @@ static void test_bad(void)
 	next = 1;
 	CHECK(ring_consume(&r, &next, UINT64_MAX, 8, 1, region, PAGES) == RING_BAD && next == 1);
 	ring_put(&r, 2, RING_PUT, 9, PAGES, page, 0); /* not mine: its page is not mine to judge */
-	ring_put(&r, 3, RING_FILL, RING_DST_ALL, 0, NULL, 0);
+	ring_put(&r, 3, RING_NOP + 5, RING_DST_ALL, 0, NULL, 0); /* unused kind */
 	next = 2;
 	CHECK(ring_consume(&r, &next, UINT64_MAX, 8, 1, region, PAGES) == RING_BAD && next == 3);
 	ring_put(&r, 4, RING_PUT, RING_DST_ALL, 1, page, 1);
@@ -266,6 +266,28 @@ static void test_bad(void)
 	free(r.slot);
 }
 
+/* A slot caught mid-rewrite (seq zeroed, data half new) is not applied, and once the new seq lands it is an overrun. */
+static void test_midwrite(void)
+{
+	struct ring r = mk(4);
+	uint8_t page[PAGE], region[PAGES * PAGE];
+	struct ring_slot *s = ring_at(&r, 1);
+	uint64_t next = 1;
+
+	memset(region, 0xee, sizeof region);
+	make_page(page, 1);
+	ring_put(&r, 1, RING_PUT, RING_DST_ALL, 3, page, 0);
+	__atomic_store_n(&s->seq, 0, __ATOMIC_RELAXED); /* the writer starts lap 2 of slot 0 */
+	make_page(page, 5);
+	memcpy(s->data, page, PAGE / 2);
+	CHECK(ring_consume(&r, &next, UINT64_MAX, 8, 1, region, PAGES) == 0 && next == 1);
+	CHECK(region[3 * PAGE] == 0xee); /* nothing was copied */
+	memcpy(s->data, page, PAGE);
+	__atomic_store_n(&s->seq, 5, __ATOMIC_RELEASE);
+	CHECK(ring_consume(&r, &next, UINT64_MAX, 8, 1, region, PAGES) == RING_OVERRUN && next == 1);
+	free(r.slot);
+}
+
 int main(void)
 {
 	test_lanes();
@@ -275,6 +297,7 @@ int main(void)
 	test_overrun();
 	test_dst();
 	test_bad();
+	test_midwrite();
 	puts("ring: ok");
 	return 0;
 }
