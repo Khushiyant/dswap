@@ -23,11 +23,14 @@
 #define TRY_DROP_NS  NSEC_PER_SEC        /* the same, after a failed open */
 #define TOKEN_WAIT_NS NSEC_PER_SEC       /* a client to name its attempt */
 #define READY_SPINS  2000                /* polls of the donor's ready before sleeping */
+#define RING_BURST   8                   /* ring slots a donor applies between looks at the requests */
+#define RING_WAIT_NS NSEC_PER_SEC        /* a slot a request promised, to appear */
 
 _Static_assert(MAX_BATCH <= MAX_VEC, "dma_vec's vector is too short");
 
 __thread sci_error_t sci_err;
 unsigned bg_pages;
+const struct ring_source *ring_src = &ring_unicast;
 
 /* True once limit_ns has passed; the first sampled check starts the clock. */
 static int spin_late(uint64_t *start, unsigned *spins, uint64_t limit_ns)
@@ -61,37 +64,81 @@ static size_t donor_size(unsigned pages)
 
 static uint64_t log_applied; /* the donor's, for its exit line */
 
+/* What a donor serves: its pages, and the ctrl pages of both sides. */
+struct donor {
+	volatile uint8_t *mem;  /* exported: ctrl page, then the log, or in ring mode the ring */
+	uint8_t *region;        /* page pg at region + pg * PAGE: inside mem, or private in ring mode */
+	struct ctrl *mine, *theirs;
+	unsigned pages, me;     /* me: this node, which a slot's dst may name */
+	struct ring ring;       /* ring.slot is NULL without -ring */
+	uint64_t rnext;         /* next ring seq to apply */
+	uint64_t consumed;      /* log entries applied */
+};
+
 /*
  * Apply the log up to the client's head and publish log_done. Posted writes
  * arrive in order, so once the caller has seen a request word, every entry
  * appended before it is visible here.
  */
-static uint64_t log_drain(volatile uint8_t *mem, struct ctrl *mine, struct ctrl *theirs,
-			  unsigned pages, uint64_t consumed)
+static void log_drain(struct donor *d)
 {
-	uint64_t head = __atomic_load_n(&mine->log_head, __ATOMIC_ACQUIRE);
+	uint64_t head = __atomic_load_n(&d->mine->log_head, __ATOMIC_ACQUIRE), consumed = d->consumed;
 
 	if (head == consumed)
-		return consumed;
+		return;
 	if (head - consumed > LOG_ENTRIES)
 		errx(1, "log overrun: head %llu, consumed %llu", (unsigned long long)head,
 		     (unsigned long long)consumed);
 	for (; consumed != head; consumed++) {
-		volatile uint64_t *e = (volatile uint64_t *)(mem + log_off(pages) +
+		volatile uint64_t *e = (volatile uint64_t *)(d->mem + log_off(d->pages) +
 							     consumed % LOG_ENTRIES * sizeof(struct log_ent));
 		uint64_t w0 = e[0], value = e[1], w2 = e[2];
 		uint32_t seq = w0, pg = w0 >> 32;
 		unsigned off = w2 & 0xffff, len = w2 >> 16 & 0xffff;
 
-		if (seq != (uint32_t)(consumed + 1) || pg >= pages || !len || len > 8 || off + len > PAGE)
+		if (seq != (uint32_t)(consumed + 1) || pg >= d->pages || !len || len > 8 || off + len > PAGE)
 			errx(1, "bad log entry %llu: seq %u page %u off %u len %u",
 			     (unsigned long long)consumed, seq, pg, off, len);
-		memcpy((void *)(mem + roff(pg) + off), &value, len); /* x86 */
+		memcpy(d->region + (size_t)pg * PAGE + off, &value, len); /* x86 */
 	}
+	d->consumed = consumed;
 	log_applied = consumed;
-	theirs->log_done = consumed;
+	d->theirs->log_done = consumed;
 	_mm_sfence();
-	return consumed;
+}
+
+/*
+ * Applies up to burst ring slots, not past seq upto, and publishes ring_done
+ * (the client's put waits on it). Returns how many. The slots were written,
+ * sfenced and given their seq by a client whose later writes reach us after
+ * them, so a slot a request or the client's flush promises is there once the
+ * request word or the tail is seen.
+ */
+static unsigned ring_apply(struct donor *d, uint64_t upto, unsigned burst)
+{
+	int n = ring_consume(&d->ring, &d->rnext, upto, burst, d->me, d->region, d->pages);
+
+	if (n < 0)
+		errx(1, "ring: %s at seq %llu", n == RING_OVERRUN ?
+		     "the client wrote over a slot not yet applied" :
+		     "a slot that cannot be applied", (unsigned long long)d->rnext);
+	if (n) {
+		d->theirs->ring_done.v = d->rnext - 1;
+		_mm_sfence();
+	}
+	return n;
+}
+
+/* Applies the ring through seq upto, which a request promises is there. */
+static void ring_catch_up(struct donor *d, uint64_t upto)
+{
+	uint64_t start = 0;
+	unsigned spins = 0;
+
+	while (d->rnext <= upto)
+		if (!ring_apply(d, upto, RING_SLOTS) && spin_late(&start, &spins, RING_WAIT_NS))
+			errx(1, "ring: seq %llu, named by a request, never arrived",
+			     (unsigned long long)d->rnext);
 }
 
 /* Connects to a segment, retrying for limit_ns. Returns the SISCI error. */
@@ -222,15 +269,14 @@ void segment_destroy(sci_local_segment_t seg, sci_map_t map)
 		errx(1, "SCIRemoveSegment: %s (0x%x)", SCIGetErrorString(e), e);
 }
 
-/* Whether any slot has a request not yet served, or the log has entries. */
-static int pending(const struct ctrl *mine, const uint32_t *last, unsigned ns,
-		   uint64_t consumed)
+/* Whether any slot has a request not yet served, or the log or ring has entries. */
+static int pending(const struct donor *d, const uint32_t *last, unsigned ns)
 {
 	for (unsigned s = 0; s < ns; s++)
-		if ((__atomic_load_n(&mine->slot[s].req, __ATOMIC_ACQUIRE) >> REQ_SEQ_SHIFT) !=
+		if ((__atomic_load_n(&d->mine->slot[s].req, __ATOMIC_ACQUIRE) >> REQ_SEQ_SHIFT) !=
 		    last[s])
 			return 1;
-	return mine->log_head != consumed;
+	return d->mine->log_head != d->consumed || (d->ring.slot && ring_ready(&d->ring, d->rnext));
 }
 
 /*
@@ -238,45 +284,50 @@ static int pending(const struct ctrl *mine, const uint32_t *last, unsigned ns,
  * writes are posted and reach us in order. It writes list[s], sfence, req[s],
  * so list[] is visible once we see the request; the log entries it appended
  * (and sfenced) under the swap lock before it claimed the page are visible
- * once we read log_head after the request, so log_drain runs first. We copy
- * the pages to the slot's own landing pages, sfence, then write done[s]; the
- * client reads its pages only after it sees done[s]. A slot has one owner at
- * a time (the client's slot bitmap, acquire and release), slots share no
- * word, and the client puts a page before it can be fetched, so the order
- * of requests on different slots does not matter.
+ * once we read log_head after the request, so log_drain runs first. In ring
+ * mode it writes need[s] and sfences before the request, and every put that
+ * could matter to the page is in the ring through need[s]: we apply the ring
+ * to it before the copy, so a fetch never reads a page whose put is still in
+ * the ring. We copy the pages to the slot's own landing pages, sfence, then
+ * write done[s]; the client reads its pages only after it sees done[s]. A slot
+ * has one owner at a time (the client's slot bitmap, acquire and release),
+ * slots share no word, and the client puts a page before it can be fetched,
+ * so the order of requests on different slots does not matter.
  */
-static unsigned serve_one(volatile uint8_t *mem, volatile uint8_t *cmem, struct ctrl *mine,
-			  struct ctrl *theirs, unsigned pages, unsigned s,
-			  uint64_t req, uint64_t *consumed)
+static unsigned serve_one(struct donor *d, volatile uint8_t *cmem, unsigned s, uint64_t req)
 {
 	uint32_t seq = req >> REQ_SEQ_SHIFT, k = req >> REQ_K_SHIFT & REQ_K_MASK;
 
-	*consumed = log_drain(mem, mine, theirs, pages, *consumed);
+	log_drain(d);
+	if (d->ring.slot) {
+		uint64_t need = __atomic_load_n(&d->mine->need[s].v, __ATOMIC_ACQUIRE);
+
+		if (need >= d->rnext)
+			ring_catch_up(d, need);
+	}
 	if (k == 0 || k > MAX_BATCH)
 		errx(1, "request for %u pages", k);
 	for (uint32_t j = 0; j < k; j++) {
-		uint32_t pg = k == 1 ? (uint32_t)req : mine->slot[s].list[j];
+		uint32_t pg = k == 1 ? (uint32_t)req : d->mine->slot[s].list[j];
 
-		if (pg >= pages)
-			errx(1, "request for page %u of %u", pg, pages);
-		memcpy((void *)(cmem + loff(s * MAX_BATCH + j)), (const void *)(mem + roff(pg)), PAGE);
+		if (pg >= d->pages)
+			errx(1, "request for page %u of %u", pg, d->pages);
+		memcpy((void *)(cmem + loff(s * MAX_BATCH + j)), d->region + (size_t)pg * PAGE, PAGE);
 	}
 	_mm_sfence(); /* pages land before the completion word */
-	theirs->done[s].v = seq;
+	d->theirs->done[s].v = seq;
 	_mm_sfence();
 	return k;
 }
 
 /* The client is done once its quit is this connection's token, not a stale one. */
-static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
-			     unsigned pages, unsigned timeout_s,
+static unsigned serve_pushes(struct donor *d, volatile uint8_t *cmem, unsigned timeout_s,
 			     sci_local_interrupt_t intr, uint64_t token)
 {
-	struct ctrl *mine = (struct ctrl *)mem, *theirs = (struct ctrl *)cmem;
+	struct ctrl *mine = d->mine, *theirs = d->theirs;
 	uint64_t deadline = now_ns() + timeout_s * NSEC_PER_SEC;
 	uint64_t idle_ns = (uint64_t)donor_idle_us * 1000, busy = now_ns();
 	uint32_t last[FETCH_SLOTS_MAX] = { 0 };
-	uint64_t consumed = 0;
 	unsigned spins = 0, pushed = 0, ns;
 
 	/* The client says how many slots it uses before its first request. */
@@ -297,15 +348,18 @@ static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
 			if ((req >> REQ_SEQ_SHIFT) == last[s])
 				continue;
 			last[s] = req >> REQ_SEQ_SHIFT;
-			pushed += serve_one(mem, cmem, mine, theirs, pages, s, req, &consumed);
+			pushed += serve_one(d, cmem, s, req);
 			served = 1;
 		}
+		/* A burst between looks at the requests, which are the clients' wait. */
+		if (d->ring.slot && ring_apply(d, UINT64_MAX, RING_BURST))
+			served = 1;
 		if (served) {
 			busy = now_ns();
 			continue;
 		}
-		if (mine->log_head != consumed) {
-			consumed = log_drain(mem, mine, theirs, pages, consumed);
+		if (mine->log_head != d->consumed) {
+			log_drain(d);
 			busy = now_ns();
 			continue;
 		}
@@ -318,11 +372,11 @@ static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
 		/*
 		 * A request posted before the flag landed sends no interrupt,
 		 * so re-check in slices while sleeping; sleep only while every
-		 * request word and the log are idle.
+		 * request word, the log and the ring are idle.
 		 */
 		theirs->sleeping = 1;
 		_mm_mfence();
-		while (mine->quit != token && !pending(mine, last, ns, consumed)) {
+		while (mine->quit != token && !pending(d, last, ns)) {
 			SCIWaitForInterrupt(intr, DONOR_WAKE_MS, 0, &sci_err);
 			if (sci_err != SCI_ERR_OK && sci_err != SCI_ERR_TIMEOUT)
 				errx(1, "SCIWaitForInterrupt: %s (0x%x)",
@@ -334,7 +388,9 @@ static unsigned serve_pushes(volatile uint8_t *mem, volatile uint8_t *cmem,
 		_mm_sfence();
 		busy = now_ns();
 	}
-	log_drain(mem, mine, theirs, pages, consumed);
+	log_drain(d);
+	if (d->ring.slot)
+		ring_apply(d, UINT64_MAX, RING_SLOTS);
 	return pushed;
 }
 
@@ -346,47 +402,66 @@ int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 	sci_remote_segment_t rseg;
 	sci_map_t lmap, rmap;
 	sci_local_interrupt_t intr;
-	volatile uint8_t *mem, *cmem;
+	struct ring_map rm = { { NULL, 0 }, NULL };
+	struct donor d = { .pages = pages, .rnext = 1 };
+	volatile uint8_t *cmem;
 	struct rusage ru;
 	uint64_t start, token, deadline;
-	unsigned pushed, intno = 0, me;
+	unsigned pushed, intno = 0;
 
 	SCI(SCIInitialize(0, &sci_err));
 	SCI(SCIOpen(&sd, 0, &sci_err));
-	me = local_node();
-	mem = segment_create(sd, &lseg, &lmap, seg_id(SEG_DONOR, client_node, inst),
-			     inst, donor_size(pages), 0);
+	d.me = local_node();
+	/* Ring mode: the pages are private memory, whatever the segment pool allows. */
+	d.mem = segment_create(sd, &lseg, &lmap, seg_id(SEG_DONOR, client_node, inst), inst,
+			       ring_mode ? RING_OFF + ring_src->seg_bytes : donor_size(pages), 0);
+	if (ring_mode) {
+		d.region = aligned_alloc(PAGE, (size_t)pages * PAGE);
+		if (!d.region)
+			errx(1, "no memory for %u pages", pages);
+	} else {
+		d.region = (uint8_t *)d.mem + roff(0);
+	}
+	d.mine = (struct ctrl *)d.mem;
 	start = now_ns();
 	for (uint64_t pg = 0; pg < pages; pg++)
-		fill(mem + roff(pg), pg, 0);
+		fill(d.region + (size_t)pg * PAGE, pg, 0);
+	if (ring_mode) {
+		if (ring_src->donor_attach(sd, d.mem, client_node, inst, &rm))
+			errx(1, "the %s ring did not attach", ring_src->name);
+		d.ring = rm.ring;
+	}
 
-	connect_retry(sd, &rseg, client_node, seg_id(SEG_CLIENT, me, inst));
+	connect_retry(sd, &rseg, client_node, seg_id(SEG_CLIENT, d.me, inst));
 	if (SCIGetRemoteSegmentSize(rseg) < loff(LAND_PAGES))
 		errx(1, "the client's segment is too small for fabric ABI %u: client too old, rebuild both",
 		     FABRIC_ABI);
 	SCI(cmem = SCIMapRemoteSegment(rseg, &rmap, 0, loff(LAND_PAGES), NULL, 0, &sci_err));
+	d.theirs = (struct ctrl *)cmem;
 	/*
 	 * The client names its attempt before its segment is available, so a
 	 * client that does not is of another ABI.
 	 */
 	deadline = now_ns() + TOKEN_WAIT_NS;
-	while (!(token = __atomic_load_n(&((struct ctrl *)cmem)->token, __ATOMIC_ACQUIRE))) {
+	while (!(token = __atomic_load_n(&d.theirs->token, __ATOMIC_ACQUIRE))) {
 		if (now_ns() > deadline)
 			errx(1, "client ABI mismatch (an old client?): no token in its segment; this donor speaks ABI %u",
 			     FABRIC_ABI);
 		usleep(1000);
 	}
 	SCI(SCICreateInterrupt(sd, &intr, ADAPTER, &intno, NULL, NULL, 0, &sci_err));
-	((struct ctrl *)cmem)->intno = intno;
-	((struct ctrl *)cmem)->abi = FABRIC_ABI;
-	_mm_sfence(); /* intno and abi land before ready */
-	((struct ctrl *)cmem)->ready = 1;
+	d.theirs->intno = intno;
+	d.theirs->abi = FABRIC_ABI;
+	d.theirs->ring_slots.v = d.ring.n;
+	d.theirs->donor_pages.v = pages;
+	_mm_sfence(); /* intno, abi and the rest land before ready */
+	d.theirs->ready = 1;
 	_mm_sfence();
-	printf("donor: %u pages exported, serving node %u instance %u\n", pages,
-	       client_node, inst);
+	printf("donor: %u pages exported, serving node %u instance %u%s\n", pages,
+	       client_node, inst, ring_mode ? " (ring, private region)" : "");
 	fflush(stdout);
 
-	pushed = serve_pushes(mem, cmem, pages, timeout_s, intr, token);
+	pushed = serve_pushes(&d, cmem, timeout_s, intr, token);
 
 	/* Like a segment, busy until the client disconnects. */
 	for (uint64_t t = now_ns(); SCIRemoveInterrupt(intr, 0, &sci_err), sci_err == SCI_ERR_BUSY;) {
@@ -398,12 +473,16 @@ int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 		errx(1, "SCIRemoveInterrupt: %s (0x%x)", SCIGetErrorString(sci_err), sci_err);
 	SCI(SCIUnmapSegment(rmap, 0, &sci_err));
 	SCI(SCIDisconnectSegment(rseg, 0, &sci_err));
+	if (rm.ring.slot && ring_src->donor_detach)
+		ring_src->donor_detach(&rm);
 	segment_destroy(lseg, lmap);
 	SCI(SCIClose(sd, 0, &sci_err));
 	SCITerminate();
+	if (ring_mode)
+		free(d.region);
 	getrusage(RUSAGE_SELF, &ru);
-	printf("donor: pushed %u pages, applied %llu forwarded stores, clean shutdown, %.2f s CPU in %.2f s\n", pushed,
-	       (unsigned long long)log_applied,
+	printf("donor: pushed %u pages, applied %llu forwarded stores and %llu ring slots, clean shutdown, %.2f s CPU in %.2f s\n", pushed,
+	       (unsigned long long)log_applied, (unsigned long long)(d.rnext - 1),
 	       ru.ru_utime.tv_sec + ru.ru_utime.tv_usec / 1e6 +
 	       ru.ru_stime.tv_sec + ru.ru_stime.tv_usec / 1e6,
 	       (now_ns() - start) / 1e9);
@@ -523,6 +602,8 @@ static int fabric_teardown(struct fabric *f, uint64_t drop_ns)
 	STOP(f->intr, "disconnect its interrupt", SCIDisconnectInterrupt(f->intr, 0, &e));
 	STOP(f->dq, "remove the DMA queue", SCIRemoveDMAQueue(f->dq, 0, &e));
 	STOP(f->seq, "remove the sequence", SCIRemoveSequence(f->seq, 0, &e));
+	if (f->rm.ring.slot && ring_src->client_detach)
+		ring_src->client_detach(f, &f->rm);
 	STOP(f->rmap, "unmap the donor's segment", SCIUnmapSegment(f->rmap, 0, &e));
 	STOP(f->rseg, "disconnect the donor's segment", SCIDisconnectSegment(f->rseg, 0, &e));
 	if (f->lseg) {
@@ -601,13 +682,16 @@ static uint64_t time_left(uint64_t deadline)
 static struct fabric *fabric_connect(unsigned donor_node, unsigned inst, unsigned pages,
 				     int soft, uint64_t wait_ns)
 {
-	size_t rsize = donor_size(pages);
+	size_t rsize = ring_mode ? RING_OFF + ring_src->seg_bytes : donor_size(pages);
 	uint64_t deadline = now_ns() + wait_ns, start = 0;
 	volatile uint8_t *lmem;
 	struct fabric *f;
 	unsigned spins = 0, me;
 	sci_error_t e;
 
+	if (ring_mode && fetch_dma)
+		return refuse(NULL, soft, "ntb %u:%u: -ring cannot fetch with dma: the donor's pages are in private memory, which the NTB cannot read",
+			      donor_node, inst);
 	stuck_reap();
 	/* The struct holds cache-line aligned words, which calloc does not give. */
 	f = aligned_alloc(alignof(struct fabric), sizeof(*f));
@@ -654,7 +738,8 @@ static struct fabric *fabric_connect(unsigned donor_node, unsigned inst, unsigne
 			      SCIGetErrorString(e), e);
 	}
 	if (SCIGetRemoteSegmentSize(f->rseg) != rsize)
-		return refuse(f, soft, "ntb %u:%u: the donor has a different -pages", donor_node, inst);
+		return refuse(f, soft, "ntb %u:%u: the donor has a different -pages, or runs %s -ring",
+			      donor_node, inst, ring_mode ? "without" : "with");
 	STEP("map the donor's segment",
 	     f->rmem = SCIMapRemoteSegment(f->rseg, &f->rmap, 0, rsize, NULL, 0, &sci_err),
 	     f->rmap = NULL);
@@ -696,6 +781,21 @@ static struct fabric *fabric_connect(unsigned donor_node, unsigned inst, unsigne
 		else
 			usleep(1000);
 	}
+	/* The size says little in ring mode: the donor names its pages. */
+	if (!!f->lctrl->ring_slots.v != !!ring_mode)
+		return refuse(f, soft, "ntb %u:%u: the donor runs %s -ring, this client %s",
+			      donor_node, inst, ring_mode ? "without" : "with",
+			      ring_mode ? "with" : "without");
+	if (f->lctrl->donor_pages.v != pages)
+		return refuse(f, soft, "ntb %u:%u: the donor has %llu pages, this client %u (-pages)",
+			      donor_node, inst, (unsigned long long)f->lctrl->donor_pages.v, pages);
+	if (ring_mode) {
+		if (ring_src->client_attach(f, &f->rm))
+			return refuse(f, soft, "ntb %u:%u: the %s ring did not attach",
+				      donor_node, inst, ring_src->name);
+		ring_tx_init(&f->own_tx, f->rm.ring, (struct fabric *const[]){ f }, 1);
+		f->tx = &f->own_tx;
+	}
 	f->rctrl->nslots = fetch_slots;
 	_mm_sfence();
 	STEP("connect to the donor's interrupt",
@@ -723,6 +823,9 @@ int fabric_close(struct fabric *f)
 	printf("# push %u:%u: %u wakeups, %u re-triggers, %llu log appends, %llu waits for a full log\n",
 	       f->node, f->inst, f->wake.triggers, f->wake.retriggers,
 	       (unsigned long long)f->log.head, (unsigned long long)f->log.full_waits);
+	if (f->tx == &f->own_tx)
+		printf("# ring %u:%u: %llu puts, %llu waits for a full ring\n", f->node, f->inst,
+		       (unsigned long long)f->own_tx.st.puts, (unsigned long long)f->own_tx.st.full_waits);
 	return fabric_teardown(f, DROP_NS);
 }
 
@@ -829,6 +932,19 @@ int push_pages(struct fabric *f, unsigned slot, const uint32_t *pg, unsigned k)
 	if (__atomic_load_n(&f->dead.v, __ATOMIC_RELAXED))
 		return -1;
 	seq = f->push_seq[slot].v = (f->push_seq[slot].v + 1) & REQ_SEQ_MASK;
+	if (f->tx) {
+		/*
+		 * The donor applies the ring through the newest put before it
+		 * reads. Nothing to say if it has applied them all, and the
+		 * request waits behind the word otherwise.
+		 */
+		uint64_t tail = __atomic_load_n(&f->tx->tail.v, __ATOMIC_ACQUIRE);
+
+		if (tail > __atomic_load_n(&f->lctrl->ring_done.v, __ATOMIC_ACQUIRE)) {
+			f->rctrl->need[slot].v = tail;
+			_mm_sfence(); /* the need lands before the request */
+		}
+	}
 	if (k == 1) {
 		rs->req = (uint64_t)seq << REQ_SEQ_SHIFT | 1ull << REQ_K_SHIFT | pg[0];
 	} else {
@@ -910,6 +1026,148 @@ void pio_flush(const struct fabric *f, uint64_t pg)
 	(void)*(volatile uint64_t *)rpage(f, pg);
 }
 
+void ring_tx_init(struct ring_tx *tx, struct ring ring, struct fabric *const *peer, unsigned npeer)
+{
+	if (!npeer || npeer > RING_PEERS)
+		errx(1, "a ring has 1 to %d peers, not %u", RING_PEERS, npeer);
+	memset(tx, 0, sizeof(*tx));
+	tx->ring = ring;
+	for (unsigned i = 0; i < npeer; i++)
+		tx->peer[i] = peer[i];
+	tx->npeer = npeer;
+}
+
+static uint64_t peer_done(const struct fabric *f)
+{
+	return __atomic_load_n(&f->lctrl->ring_done.v, __ATOMIC_ACQUIRE);
+}
+
+/* The lowest seq every peer has applied. */
+static uint64_t ring_acked(const struct ring_tx *tx)
+{
+	uint64_t lo = UINT64_MAX;
+
+	for (unsigned i = 0; i < tx->npeer; i++) {
+		uint64_t v = peer_done(tx->peer[i]);
+
+		lo = v < lo ? v : lo;
+	}
+	return lo;
+}
+
+static int ring_lost(const struct ring_tx *tx)
+{
+	for (unsigned i = 0; i < tx->npeer; i++)
+		if (__atomic_load_n(&tx->peer[i]->dead.v, __ATOMIC_RELAXED))
+			return 1;
+	return 0;
+}
+
+/*
+ * Waits until every peer has applied seq upto, waking one that sleeps. The
+ * timeout is lost_ms from the first check, for the peer still behind (which
+ * lost_check marks); a peer found dead, by it or by an event, fails the wait.
+ */
+static int ring_wait(struct ring_tx *tx, uint64_t upto)
+{
+	uint64_t start = 0, next = 0;
+	unsigned spins = 0;
+
+	while (ring_acked(tx) < upto) {
+		if (++spins % 64 == 0)
+			for (unsigned i = 0; i < tx->npeer; i++)
+				if (peer_done(tx->peer[i]) < upto &&
+				    lost_check(tx->peer[i], &start, &next))
+					return -1;
+		_mm_pause();
+	}
+	return 0;
+}
+
+/* Wakes each peer that sleeps with seq upto not yet applied; -1 if one cannot be reached. */
+static int ring_wake(struct ring_tx *tx, uint64_t upto)
+{
+	for (unsigned i = 0; i < tx->npeer; i++) {
+		struct fabric *f = tx->peer[i];
+
+		if (peer_done(f) < upto && f->lctrl->sleeping && trigger(f, &f->wake.triggers)) {
+			mark_dead(f);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The put takes the next seq and writes its slot under the ring's lock, so
+ * seq order is write order, as the donor applies them. Waiting for room holds
+ * the lock, so it is bounded by lost_ms like every wait here. The tail moves
+ * after the slot is written and sfenced: a fetch or flush that reads it finds
+ * a put that has been posted.
+ */
+int ring_tx_put(struct ring_tx *tx, uint32_t pg, const uint8_t *src, unsigned dst)
+{
+	uint64_t seq;
+	int r = 0;
+
+	while (__atomic_exchange_n(&tx->lock.v, 1, __ATOMIC_ACQUIRE))
+		_mm_pause();
+	seq = tx->tail.v + 1;
+	if (ring_lost(tx)) {
+		r = -1;
+	} else if (!ring_room(&tx->ring, seq, ring_acked(tx))) {
+		tx->st.full_waits++;
+		r = ring_wait(tx, seq - tx->ring.n);
+	}
+	if (!r) {
+		ring_put(&tx->ring, seq, RING_PUT, dst, pg, src, 0);
+		__atomic_store_n(&tx->tail.v, seq, __ATOMIC_RELEASE);
+		tx->st.puts++;
+	}
+	__atomic_store_n(&tx->lock.v, 0, __ATOMIC_RELEASE);
+	return r;
+}
+
+int ring_tx_flush(struct ring_tx *tx)
+{
+	uint64_t upto = __atomic_load_n(&tx->tail.v, __ATOMIC_ACQUIRE);
+
+	if (ring_lost(tx))
+		return -1;
+	if (ring_acked(tx) >= upto)
+		return 0;
+	return ring_wake(tx, upto) ?: ring_wait(tx, upto);
+}
+
+/* The core's ring: inside the donor's per-client segment, after the ctrl page. */
+static int unicast_donor_attach(sci_desc_t sd, volatile uint8_t *seg, unsigned client, unsigned inst,
+				struct ring_map *m)
+{
+	(void)sd;
+	(void)client;
+	(void)inst;
+	m->ring = (struct ring){ (struct ring_slot *)(seg + RING_OFF), RING_SLOTS };
+	return 0;
+}
+
+static int unicast_client_attach(struct fabric *f, struct ring_map *m)
+{
+	if (f->lctrl->ring_slots.v != RING_SLOTS) {
+		WARN(f, "the donor's ring has %llu slots, this client's %u: rebuild both",
+		     (unsigned long long)f->lctrl->ring_slots.v, RING_SLOTS);
+		return -1;
+	}
+	m->ring = (struct ring){ (struct ring_slot *)(f->rmem + RING_OFF), RING_SLOTS };
+	return 0;
+}
+
+const struct ring_source ring_unicast = {
+	.name = "unicast",
+	.seg_bytes = RING_SLOTS * sizeof(struct ring_slot),
+	.donor_attach = unicast_donor_attach,
+	.client_attach = unicast_client_attach,
+};
+
 /*
  * Opens one connection; c in the other ops. A donor instance can be open once
  * per process (and per host: the landing segment's ID names it).
@@ -985,18 +1243,31 @@ static const uint8_t *ntb_fetch(void *c, unsigned slot, const uint32_t *pg, unsi
 }
 
 /* The mapping outlives a dead donor; the next fetch finds out. */
+/*
+ * Direct: a posted write into the donor's page; the put and a later fetch
+ * request travel the same path, so they arrive in order. Ring mode: the
+ * next slot, and -1 once the donor is lost.
+ */
 static int ntb_put(void *c, uint32_t pg, const uint8_t *src)
 {
-	memcpy((void *)rpage(c, pg), src, PAGE);
+	struct fabric *f = c;
+
+	if (f->tx)
+		return ring_tx_put(f->tx, pg, src, RING_DST_ALL);
+	memcpy((void *)rpage(f, pg), src, PAGE);
 	_mm_sfence();
 	return 0;
 }
 
 static int ntb_flush(void *c)
 {
+	struct fabric *f = c;
+
+	if (f->tx)
+		return ring_tx_flush(f->tx);
 	/* A DMA fetch is not ordered behind CPU writes; this read is. */
 	if (fetch_dma)
-		pio_flush(c, 0);
+		pio_flush(f, 0);
 	return 0;
 }
 

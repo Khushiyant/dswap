@@ -18,17 +18,30 @@
  * LOG_ENTRIES stores. The client appends an entry (stores, sfence, new
  * log_head, sfence); the donor applies entries in order, before any later
  * request, and publishes the count in ctrl.log_done.
+ *
+ * Ring mode (ring_mode, -ring on both sides): puts are not posted into the
+ * donor's pages. The donor keeps its pages in private memory, which may be
+ * larger than a SISCI segment can be, and exports only its ctrl page and a
+ * ring of RING_SLOTS slots (ring.h). The client writes each evicted page to
+ * the next slot and the donor, in its serve loop, copies the slots in seq order
+ * to its pages and publishes the seq consumed in ctrl.ring_done. Fetches are
+ * still pushed by the donor; before serving one it applies the ring up to
+ * the slot the client names in ctrl.need[slot], the newest put at the time,
+ * so a fetch never reads a page whose put is still in the ring. Where the ring
+ * is mapped is the ring_source hook below; the core's is a unicast ring
+ * inside the donor segment, one per client.
  */
 #ifndef FABRIC_H
 #define FABRIC_H
 
 #include "ntbid.h"
+#include "ring.h"
 #include "sisci_api.h"
 #include "transport.h"
 
 #define ADAPTER       0
 /* Bumped when the layout of either segment changes. */
-#define FABRIC_ABI    3
+#define FABRIC_ABI    4
 /* One forwarded store: the low len bytes of value go to byte off of page. */
 struct log_ent {
 	uint32_t seq; /* index + 1, to catch a broken ordering */
@@ -93,6 +106,10 @@ struct ctrl {
 	char pad7[56];
 	struct ctrl_slot slot[FETCH_SLOTS_MAX];
 	struct ctrl_word done[FETCH_SLOTS_MAX]; /* client: last served seq */
+	struct ctrl_word need[FETCH_SLOTS_MAX]; /* donor: ring seq to apply before the slot's request */
+	struct ctrl_word ring_done; /* client: ring seq applied, all of 1..v */
+	struct ctrl_word ring_slots; /* client: slots in the donor's ring, 0: no ring; before ready */
+	struct ctrl_word donor_pages; /* client: the donor's -pages; before ready */
 	/*
 	 * Last, so that every field above keeps its ABI 2 offset and a peer of
 	 * the other ABI is found by abi, which stays first.
@@ -102,7 +119,8 @@ struct ctrl {
 };
 _Static_assert(sizeof(struct ctrl_slot) == 128, "a slot is two cache lines");
 _Static_assert(sizeof(struct ctrl_word) == 64, "a word is one cache line");
-_Static_assert(sizeof(struct ctrl) == 2112, "the on-wire layout of FABRIC_ABI 3");
+_Static_assert(sizeof(struct ctrl) == 2816, "the on-wire layout of FABRIC_ABI 4");
+_Static_assert(sizeof(struct ctrl) <= PAGE, "the ctrl is page 0");
 
 extern __thread sci_error_t sci_err;
 
@@ -123,6 +141,79 @@ extern __thread sci_error_t sci_err;
 			     __LINE__, #call, SCIGetErrorString(sci_err), \
 			     sci_err);                                   \
 	} while (0)
+
+/*
+ * The ring. A ring_tx is the client's end: one writer numbering slots, and
+ * the donors (peers) that must consume each before its slot is reused. In the
+ * core there is one ring per connection and the connection is its only peer.
+ * A ring shared by several donors (a multicast group, in the enterprise
+ * build) is one ring_tx whose peer[] holds all their connections, each of which
+ * points its tx at it: the writer then waits for the slowest peer's ring_done,
+ * and every fetch names the shared tail. The peers array is read without a lock
+ * by waiters; change it only with no put or flush running.
+ */
+#define RING_PEERS 8
+#define RING_SLOTS 256 /* the core's unicast ring: 1 MiB per client */
+#define RING_OFF   PAGE /* the ring follows the ctrl page in the donor's segment */
+_Static_assert(RING_SLOTS * sizeof(struct ring_slot) % PAGE == 0, "a ring is whole pages");
+
+struct fabric;
+struct ring_tx {
+	struct ring ring;
+	struct fabric *peer[RING_PEERS]; /* ring_done of each: lctrl->ring_done.v */
+	unsigned npeer;
+	struct ctrl_word lock; /* v: a put holds the ring; slots are written in seq order */
+	struct ctrl_word tail; /* v: last seq written; stored under lock, read by anyone */
+	struct {
+		uint64_t puts, full_waits; /* under lock */
+	} st __attribute__((aligned(64)));
+};
+
+/* Sets up tx to write ring, to be consumed by peer[0 .. npeer), at most RING_PEERS. */
+void ring_tx_init(struct ring_tx *tx, struct ring ring, struct fabric *const *peer, unsigned npeer);
+/* Writes pg as the next slot, waiting for room; dst is a member or RING_DST_ALL. 0, or -1 if a peer is lost. */
+int ring_tx_put(struct ring_tx *tx, uint32_t pg, const uint8_t *src, unsigned dst);
+/* Waits until every peer has applied every put that returned before the call. 0, or -1 if a peer is lost. */
+int ring_tx_flush(struct ring_tx *tx);
+
+/*
+ * THE SEAM for a ring that is not the core's. A ring_source says where a ring
+ * lives; the core's, ring_unicast, puts it in the donor's per-client segment.
+ * An enterprise build sets ring_src before opening or serving (and before any
+ * thread starts) to map something else, such as a segment that a donor made with
+ * SCI_FLAG_BROADCAST and its clients connect to as a multicast group. What
+ * stays the same: the slot format, the donor's ctrl (ring_done is per
+ * connection, so each donor acknowledges on its own), and the serve loop. The
+ * hooks run once per connection, in fabric_open or run_donor, and exit or
+ * return -1 with a warning on failure.
+ */
+struct ring_map {
+	struct ring ring;
+	void *priv; /* the source's, e.g. its multicast connection */
+};
+
+struct ring_source {
+	const char *name;
+	/* Bytes of ring the donor's per-client segment holds after the ctrl page; 0 if the ring is elsewhere. */
+	size_t seg_bytes;
+	/*
+	 * Donor: the ring it reads, for the client at client/inst. seg is the donor's
+	 * per-client segment, mapped; ctrl is its page 0 and seg + RING_OFF what seg_bytes made.
+	 * A group donor creates its group segment here.
+	 */
+	int (*donor_attach)(sci_desc_t sd, volatile uint8_t *seg, unsigned client, unsigned inst,
+			    struct ring_map *m);
+	void (*donor_detach)(struct ring_map *m); /* may be NULL */
+	/*
+	 * Client: the ring f writes, once f's donor is ready (f->rctrl and f->rmem are mapped;
+	 * f->lctrl->ring_slots is the donor's slot count). The core then makes f's ring_tx over
+	 * it; a source that shares one ring replaces f->tx afterwards (see ring_tx).
+	 */
+	int (*client_attach)(struct fabric *f, struct ring_map *m);
+	void (*client_detach)(struct fabric *f, struct ring_map *m); /* may be NULL */
+};
+extern const struct ring_source ring_unicast;
+extern const struct ring_source *ring_src; /* default &ring_unicast */
 
 /*
  * One client connection to one donor instance. A process may hold several,
@@ -147,6 +238,9 @@ struct fabric {
 	uint64_t token; /* ctrl.token, which the donor's quit must match */
 	int sisci; /* holds a reference on the process's SISCI */
 	int lavail; /* the landing segment is available: a donor may be serving us */
+	struct ring_map rm; /* ring mode: where we put; rm.ring.slot is NULL otherwise */
+	struct ring_tx *tx; /* ring mode: the ring our puts go to, &own_tx in the core */
+	struct ring_tx own_tx;
 	struct fabric *stuck_next; /* on the list of connections that could not be removed */
 	/*
 	 * Each word below is a cache line of its own (aligned in struct
@@ -154,7 +248,7 @@ struct fabric {
 	 * the pointers above or of a neighbouring word.
 	 */
 	struct ctrl_word push_seq[FETCH_SLOTS_MAX]; /* v: last seq, per slot */
-	struct ctrl_word dead;   /* v: the donor was lost, fail every fetch */
+	struct ctrl_word dead;   /* v: the donor was lost, fail every fetch and put */
 	struct ctrl_word trig;   /* v: a thread is triggering the donor */
 	struct ctrl_word dma;    /* v: the DMA queue is in use */
 	struct {

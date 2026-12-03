@@ -20,6 +20,10 @@
  *            write log instead of fetching it. Increments read first and
  *            never qualify; -store makes writes plain stores. With -threads
  *            each thread writes only its own words.
+ * -ring      (NTB, on the donor and the client alike) put pages through a ring
+ *            the donor applies to its own memory, which then may exceed the
+ *            host's SISCI segment pool; the client's put and flush wait for
+ *            the donor's acknowledgement. Not with -forward or -fetch dma.
  * -policy    ghost (default) protects pages refetched soon after eviction;
  *            fifo is plain FIFO.
  * -idle US   the evictor and handler spin this long after their last work
@@ -322,9 +326,10 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: uswap -donor -rn NODE[:INST] | -tcp [:]PORT | -rdma [ADDR:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
 		"             [-bw MBIT] (TCP donor only: limit to MBIT Mbit/s, 0 = none; NTB ignores it)\n"
+		"             [-ring] (NTB: keep the pages in private memory and take puts through a ring; the client needs -ring too)\n"
 		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT | -rdma HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
 		"             [-ahead N] [-reserve N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
-		"             [-sigbus] [-forward] [-store] [-threads N]\n"
+		"             [-sigbus] [-forward] [-store] [-threads N] [-ring] (NTB; not with -forward or -fetch dma)\n"
 		"             [-slots N] [-idle US] [-cdf] [-plugin PATH]...\n"
 		"             [-lost-ms MS] [-policy ghost|fifo] [-stats DIR] [-stats-sec N]\n"
 		"       uswap -local [-pages N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
@@ -359,6 +364,7 @@ int main(int argc, char **argv)
 		{ "idle",     required_argument, NULL, 'i' },
 		{ "policy",   required_argument, NULL, 'P' },
 		{ "forward",  no_argument,       NULL, 'F' },
+		{ "ring",     no_argument,       NULL, 'g' },
 		{ "store",    no_argument,       NULL, 'S' },
 		{ "plugin",   required_argument, NULL, 'G' },
 		{ "stats",    required_argument, NULL, 'm' },
@@ -485,6 +491,9 @@ int main(int argc, char **argv)
 		case 'S':
 			plain_store = 1;
 			break;
+		case 'g':
+			ring_mode = 1;
+			break;
 		case 'i':
 			/* 0: neither the donor nor the client ever sleeps. */
 			idle_us = donor_idle_us = parse_uint("-idle", optarg);
@@ -515,6 +524,12 @@ int main(int argc, char **argv)
 		errx(1, "-sigbus needs -client");
 	if (forward && !(sigbus && role == CLIENT))
 		errx(1, "-forward needs -client -sigbus");
+	if (ring_mode && (role == LOCAL || strcmp(tr->name, "ntb")))
+		errx(1, "-ring needs the NTB transport (-rn)");
+	if (ring_mode && forward)
+		errx(1, "-ring cannot forward stores: the donor's pages are not in a segment the log could address");
+	if (ring_mode && fetch_dma)
+		errx(1, "-ring cannot fetch with dma: the donor's pages are in private memory, which the NTB cannot read");
 	if (stats_dir && role == DONOR)
 		errx(1, "-stats needs -client or -local");
 	if (slots_set && !sigbus)

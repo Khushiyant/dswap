@@ -78,6 +78,7 @@ extern unsigned lost_ms;
 extern unsigned fetch_slots;
 extern unsigned donor_bw_mbit; /* TCP donor limit in Mbit/s; 0 = none */
 extern unsigned donor_idle_us; /* NTB donor spins this long, then sleeps */
+extern int ring_mode; /* NTB: puts go through a ring the donor applies to private memory (fabric.h) */
 
 const struct transport *transport_find(const char *name); /* NULL if unknown */
 

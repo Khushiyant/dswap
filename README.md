@@ -70,6 +70,11 @@ If the donor stops answering for `USWAP_LOST_MS` (default 1000), the program
 exits with `uswap: donor lost` rather than hang or use a page it never got
 back.
 
+`-ring` on the donor and on the client (`USWAP_RING=1`; NTB only) keeps the
+donor's pages in ordinary memory, so a donor can exceed the host's SISCI segment
+pool. The client then puts each evicted page to a ring that the donor copies out
+and acknowledges. It does not combine with `-forward` or `-fetch dma`.
+
 `uswap -donor -tcp :PORT -bw MBIT` limits a TCP donor to MBIT Mbit/s
 (0 means no limit; an NTB donor ignores it).
 

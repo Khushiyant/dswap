@@ -9,6 +9,7 @@
 #include "transport.h"
 
 int fetch_dma; /* fetch with the DMA engine, not the donor CPU (ntb only) */
+int ring_mode; /* see transport.h */
 unsigned donor_idle_us = IDLE_US;
 unsigned donor_bw_mbit;
 unsigned lost_ms = LOST_MS;

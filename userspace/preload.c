@@ -16,7 +16,8 @@
  *                   0: handler thread
  *   USWAP_FORWARD   1: a pure store to a donor page goes to the donor's
  *                   write log instead of fetching it (needs USWAP_SIGBUS=1;
- *                   default USWAP_SIGBUS)
+ *                   default USWAP_SIGBUS, and 0 with USWAP_RING)
+ *   USWAP_RING      1 (NTB only): as uswap -ring; the donor needs -ring too
  *   USWAP_CPU       as uswap -cpu (default 2): the main thread runs there,
  *                   the evictor on CPU - 1 and the handler on CPU + 1
  *   USWAP_APP_CPUS  "rest": after start-up, run on every online CPU except
@@ -864,9 +865,14 @@ __attribute__((constructor)) static void uswap_init(void)
 	/* Every faulting thread fetches with sigbus; a handler thread alone. */
 	fetch_slots = sigbus ? env_uint("USWAP_FETCH_SLOTS", ncpu < FETCH_SLOTS_MAX ? ncpu : FETCH_SLOTS_MAX) : 1;
 	swap_check(threads);
-	forward = env_uint("USWAP_FORWARD", sigbus);
+	ring_mode = env_uint("USWAP_RING", 0);
+	if (ring_mode > 1 || (ring_mode && (strcmp(tr->name, "ntb") || fetch_dma)))
+		errx(1, "USWAP_RING takes 0 or 1, and needs USWAP_NODE and USWAP_FETCH=push");
+	forward = env_uint("USWAP_FORWARD", sigbus && !ring_mode);
 	if (forward > 1 || (forward && !sigbus))
 		errx(1, "USWAP_FORWARD takes 0 or 1, and needs USWAP_SIGBUS=1");
+	if (forward && ring_mode)
+		errx(1, "USWAP_FORWARD and USWAP_RING cannot be combined");
 	if (cpu >= ncpu)
 		errx(1, "USWAP_CPU must be below %u", ncpu);
 	if (reserve && cpu < 1)
