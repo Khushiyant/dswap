@@ -7,7 +7,7 @@ TSAN    = -O1 -fsanitize=thread -fno-omit-frame-pointer
 # SISCI=0 builds uswap and libuswap.so without the ntb transport.
 SISCI  ?= 1
 ifeq ($(SISCI),1)
-TOOLS   = pagebench uswap mcastbench
+TOOLS   = pagebench uswap mcastbench mcastprobe
 FABRIC  = fabric.c fabric.h ntbid.h
 ALL_CFLAGS  = $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -pthread -I$(DIS)/include -I$(DIS)/include/dis
 ALL_LDFLAGS = $(LDFLAGS) -L$(DIS)/lib64 -Wl,-rpath,$(DIS)/lib64

@@ -26,24 +26,13 @@
 #include <unistd.h>
 
 #include "fabric.h"
+#include "mcast.h"
 
-#define RING       128
 #define MAX_DONORS 8
 #define ACK_BATCH  8 /* a donor acks every this many pages, or when idle */
 #define WARMUP     5000
 #define MC_GROUP   0 /* multicast group, which is also the segment ID */
-#define CLOSE_PAGE UINT32_MAX /* a slot with this page ends the run */
 #define SETUP_NS   (30 * NSEC_PER_SEC)
-
-struct slot {
-	volatile uint64_t seq; /* written last; 0 until first used */
-	volatile uint32_t page;
-	char pad[52];
-	uint8_t data[PAGE];
-};
-_Static_assert(sizeof(struct slot) == PAGE + 64, "the header is one cache line");
-#define RING_BYTES (RING * sizeof(struct slot))
-_Static_assert(RING_BYTES % PAGE == 0, "a segment is whole pages");
 
 /* One per donor, in the client's segment; each donor writes only its own. */
 struct ack {
@@ -53,27 +42,6 @@ struct ack {
 	char pad[40];
 };
 _Static_assert(sizeof(struct ack) == 64, "an ack is one cache line");
-
-static inline volatile struct slot *slot_of(volatile struct slot *ring, uint64_t seq)
-{
-	return ring + (seq - 1) % RING;
-}
-
-/* The page put as seq; both sides compute it, so the donor can check it. */
-static inline uint32_t page_of(uint64_t seq, unsigned pages)
-{
-	return seq * 2654435761ull % pages;
-}
-
-/* Ordered, like fabric.c's writes: the page lands before the seq. */
-static void put_slot(volatile struct slot *s, uint64_t seq, uint32_t page, const void *src)
-{
-	s->page = page;
-	memcpy((void *)s->data, src, PAGE);
-	_mm_sfence();
-	s->seq = seq;
-	_mm_sfence();
-}
 
 /* --- donor --- */
 
