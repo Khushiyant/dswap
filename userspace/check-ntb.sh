@@ -190,9 +190,8 @@ kill_donor() {
 # 6. A replica that dies is only written to, never read, and is found out all
 # the same: its next put or flush fails, and the client exits 1, donor lost.
 # Before ABI 4's segment events and the dead check in put, the client finished
-# as if nothing had happened. The segment event reaches it at once; a donor that
-# stopped serving with its segment in place is found by the timeout, which
-# -lost-ms bounds, so the run is long enough for either.
+# as if nothing had happened. A killed donor's segment goes with it, and the
+# event reaches the client (6-9 ms on the testbed), so the output must say so.
 replica_killed() {
 	donor d0 0
 	donor d1 1
@@ -201,15 +200,35 @@ replica_killed() {
 	kill_donor 12 1
 	finish "$CLIENT" c 90
 	[ "$rc" = 1 ] && grep -q "donor lost" "$tmp/c" || fail "$1: replica killed: rc $rc"
-	how=timeout
-	grep -q "ntb $D:1: segment event" "$tmp/c" && how="segment event"
+	grep -q "ntb $D:1: segment event" "$tmp/c" || fail "$1: replica killed: no segment event for $D:1"
 	kill_all
 	finish "$DONOR" d0 70
 	finish "$DONOR" d1 70
-	echo "ok: $1: a replica killed under tee is found by its next put (rc 1, donor lost), by $how"
+	echo "ok: $1: a replica killed under tee is found by its next put (rc 1, donor lost), by segment event"
 	grep "^uswap: ntb $D:1" "$tmp/c" | head -3
 }
 replica_killed direct
+
+# replica_stopped MODE: a replica that is stopped, not killed, keeps its segment
+# and so sends no event: only the timeout finds it, within about -lost-ms.
+replica_stopped() {
+	donor d0 0
+	donor d1 1
+	sleep 1
+	tee_client c "" -ops 100000000 -lost-ms 3000
+	sleep 12
+	remote "$CLIENT" "test ! -f $OUT/c.rc" || fail "the client ended before donor 1 was stopped"
+	killmine "$DONOR" STOP d1
+	finish "$CLIENT" c 15
+	killmine "$DONOR" CONT d1
+	[ "$rc" = 1 ] && grep -q "donor lost" "$tmp/c" || fail "$1: replica stopped: rc $rc"
+	grep -q "segment event" "$tmp/c" && fail "$1: replica stopped: a segment event for a segment that stayed"
+	kill_all
+	finish "$DONOR" d0 70
+	finish "$DONOR" d1 70
+	echo "ok: $1: a replica stopped under tee is found by the timeout (rc 1, donor lost), with no segment event"
+}
+replica_stopped direct
 
 # 7. A donor that dies while it is read is lost: exit 1 within lost-ms.
 for victim in 0 1; do
@@ -220,6 +239,7 @@ for victim in 0 1; do
 	kill_donor 12 $victim
 	finish "$CLIENT" c 90
 	[ "$rc" = 1 ] && grep -q "donor lost" "$tmp/c" || fail "donor $victim killed: rc $rc"
+	grep -q "ntb $D:$victim: segment event" "$tmp/c" || fail "donor $victim killed: no segment event"
 	kill_all
 	finish "$DONOR" d0 70
 	finish "$DONOR" d1 70
@@ -250,7 +270,14 @@ for cfg in "1 1" "3 8" "1 8" "3 1"; do
 	echo "ok: a ring donor, -verify, threads $1 ahead $2"
 done
 
-# 9. A private region larger than the segment pool.
+# 9. A private region larger than the segment pool. First the control: a direct
+# donor of that size has to put its pages in a segment, and cannot.
+RING=
+donor d0 0 $BIG_PAGES
+finish "$DONOR" d0 30
+[ "$rc" != 0 ] && grep -qi "out of local resources" "$tmp/d0" || fail "a direct donor of $BIG_PAGES pages: rc $rc, expected no segment (BIG_PAGES must exceed the pool)"
+RING=-ring
+echo "ok: a direct donor of $BIG_PAGES pages cannot create its segment"
 donor d0 0 $BIG_PAGES
 sleep 1
 start "$CLIENT" c "timeout 180 ./uswap -client -rn $D:0 -pages $BIG_PAGES -resident 8192 -sigbus -cpu 1 -verify \
@@ -289,6 +316,7 @@ echo "ok: -ring with -forward or -fetch dma is refused"
 
 # 12. A ring replica that dies, only written to, and the read donor that dies.
 replica_killed ring
+replica_stopped ring
 for victim in 0 1; do
 	donor d0 0
 	donor d1 1
@@ -297,6 +325,7 @@ for victim in 0 1; do
 	kill_donor 12 $victim
 	finish "$CLIENT" c 90
 	[ "$rc" = 1 ] && grep -q "donor lost" "$tmp/c" || fail "ring donor $victim killed: rc $rc"
+	grep -q "ntb $D:$victim: segment event" "$tmp/c" || fail "ring donor $victim killed: no segment event"
 	kill_all
 	finish "$DONOR" d0 70
 	finish "$DONOR" d1 70
