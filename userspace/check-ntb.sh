@@ -210,7 +210,9 @@ replica_killed() {
 replica_killed direct
 
 # replica_stopped MODE: a replica that is stopped, not killed, keeps its segment
-# and so sends no event: only the timeout finds it, within about -lost-ms.
+# and so sends no event: only the timeout finds it, within about -lost-ms. Only
+# ring mode has a put that waits on the donor; a direct put is posted and never
+# looks back, so the direct client does not notice a stopped replica.
 replica_stopped() {
 	donor d0 0
 	donor d1 1
@@ -228,7 +230,6 @@ replica_stopped() {
 	finish "$DONOR" d1 70
 	echo "ok: $1: a replica stopped under tee is found by the timeout (rc 1, donor lost), with no segment event"
 }
-replica_stopped direct
 
 # 7. A donor that dies while it is read is lost: exit 1 within lost-ms.
 for victim in 0 1; do
