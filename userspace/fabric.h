@@ -167,6 +167,17 @@ static inline volatile uint8_t *landing(unsigned slot)
 
 int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 	      unsigned timeout_s);
+
+/* Local segment of size bytes, zeroed and available; exits on error. */
+volatile uint8_t *segment_create(sci_desc_t sd, sci_local_segment_t *seg,
+				 sci_map_t *map, unsigned id, unsigned inst,
+				 size_t size, unsigned flags);
+void segment_destroy(sci_local_segment_t seg, sci_map_t map);
+/* Connects to a segment, retrying for 30 s while its owner starts up. */
+void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg, unsigned node,
+		   unsigned id);
+unsigned local_node(void);
+
 void fabric_open(unsigned donor_node, unsigned inst, unsigned pages);
 void fabric_close(void);
 

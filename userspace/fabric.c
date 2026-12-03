@@ -90,7 +90,7 @@ static uint64_t log_drain(volatile uint8_t *mem, struct ctrl *mine, struct ctrl 
 	return consumed;
 }
 
-static void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg,
+void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg,
 			  unsigned node, unsigned id)
 {
 	uint64_t start = now_ns();
@@ -107,7 +107,7 @@ static void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg,
 }
 
 /* This host's node ID: SISCI segment IDs name the peer, see ntbid.h. */
-static unsigned local_node(void)
+unsigned local_node(void)
 {
 	unsigned id = 0;
 
@@ -115,13 +115,13 @@ static unsigned local_node(void)
 	return id;
 }
 
-static volatile uint8_t *segment_create(sci_desc_t sd, sci_local_segment_t *seg,
-					sci_map_t *map, unsigned id,
-					unsigned inst, size_t size)
+volatile uint8_t *segment_create(sci_desc_t sd, sci_local_segment_t *seg,
+				 sci_map_t *map, unsigned id, unsigned inst,
+				 size_t size, unsigned flags)
 {
 	volatile uint8_t *mem;
 
-	SCICreateSegment(sd, seg, id, size, NULL, NULL, 0, &sci_err);
+	SCICreateSegment(sd, seg, id, size, NULL, NULL, flags, &sci_err);
 	if (sci_err == SCI_ERR_SEGMENTID_USED)
 		errx(1, "instance %u is in use on this host", inst);
 	if (sci_err != SCI_ERR_OK)
@@ -138,7 +138,7 @@ static volatile uint8_t *segment_create(sci_desc_t sd, sci_local_segment_t *seg,
  * Removal fails with BUSY while the peer is connected, and Dolphin 5.25 has no
  * SCIWaitForLocalSegmentEvent, so poll.
  */
-static void segment_destroy(sci_local_segment_t seg, sci_map_t map)
+void segment_destroy(sci_local_segment_t seg, sci_map_t map)
 {
 	uint64_t start = now_ns();
 
@@ -288,7 +288,7 @@ int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 	SCI(SCIOpen(&sd, 0, &sci_err));
 	me = local_node();
 	mem = segment_create(sd, &lseg, &lmap, seg_id(SEG_DONOR, client_node, inst),
-			     inst, donor_size(pages));
+			     inst, donor_size(pages), 0);
 	start = now_ns();
 	for (uint64_t pg = 0; pg < pages; pg++)
 		fill(mem + roff(pg), pg, 0);
@@ -344,7 +344,7 @@ void fabric_open(unsigned donor_node, unsigned inst, unsigned pages)
 	SCI(SCIOpen(&fab.sd, 0, &sci_err));
 	lmem = segment_create(fab.sd, &fab.lseg, &fab.lmap,
 			      seg_id(SEG_CLIENT, donor_node, inst), inst,
-			      loff(LAND_PAGES + bg_pages));
+			      loff(LAND_PAGES + bg_pages), 0);
 	fab.lctrl = (struct ctrl *)lmem;
 	fab.land = lmem + loff(0);
 
