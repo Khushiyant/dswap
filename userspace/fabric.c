@@ -552,7 +552,8 @@ static void stuck_reap(void)
 		*p = f->stuck_next;
 		SCIClose(f->sd, 0, &e);
 		sisci_put();
-		free(f);
+		if (!f->pinned)
+			free(f);
 	}
 	pthread_mutex_unlock(&stuck_mu);
 }
@@ -602,8 +603,9 @@ static const char *cb_name(sci_segment_cb_reason_t r)
  * segment in place. Only atomic stores to f, no waiting and no SISCI call: the
  * SIGBUS path reads dead the same way and nothing here can block it. A link that
  * is down and may come back (NOT_OPERATIONAL) is reported but left to the timeout.
- * Teardown ignores events, since our own disconnect is one, and frees f only
- * after SCIDisconnectSegment, which ends the callbacks.
+ * Teardown ignores events, since our own disconnect is one. SCIDisconnectSegment
+ * returns only once a running callback has returned (measured: with one asleep
+ * for 2 s, it waited the rest), so f is freed after it; if it fails, never.
  */
 static sci_callback_action_t seg_event(void *arg, sci_remote_segment_t seg,
 				       sci_segment_cb_reason_t reason, sci_error_t status)
@@ -628,7 +630,7 @@ static sci_callback_action_t seg_event(void *arg, sci_remote_segment_t seg,
 			(void)!write(2, msg, n);
 		}
 		return SCI_CALLBACK_CANCEL;
-	case SCI_CB_CONNECT: /* not delivered for a remote segment, says sisci_types.h; seen on close */
+	case SCI_CB_CONNECT: /* sisci_types.h says not for a remote segment; it comes right after connecting */
 		return SCI_CALLBACK_CONTINUE;
 	default:
 		WARN(f, "segment event: %s (%d)", cb_name(reason), (int)reason);
@@ -672,6 +674,10 @@ static int fabric_teardown(struct fabric *f, uint64_t drop_ns)
 		ring_src->client_detach(f, &f->rm);
 	STOP(f->rmap, "unmap the donor's segment", SCIUnmapSegment(f->rmap, 0, &e));
 	STOP(f->rseg, "disconnect the donor's segment", SCIDisconnectSegment(f->rseg, 0, &e));
+	if (f->rseg && e != SCI_ERR_OK) {
+		WARN(f, "its memory stays allocated, since segment events may still name it");
+		f->pinned = 1;
+	}
 	if (f->lseg) {
 		sci_error_t first;
 
@@ -691,7 +697,8 @@ static int fabric_teardown(struct fabric *f, uint64_t drop_ns)
 	STOP(f->sd, "close the descriptor", SCIClose(f->sd, 0, &e));
 	if (f->sisci)
 		sisci_put();
-	free(f);
+	if (!f->pinned)
+		free(f);
 	return bad;
 #undef STOP
 }
