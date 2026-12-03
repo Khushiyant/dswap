@@ -62,6 +62,16 @@ int main(void)
 				CHECK(!seen[id & 0xffffff]);
 				seen[id & 0xffffff] = 1;
 			}
+
+	/*
+	 * One client with connections to several donors exports one segment per
+	 * (donor node, instance); each donor exports one per (client, instance).
+	 * The same donor instance twice gives one ID, which SISCI refuses.
+	 */
+	CHECK(seg_id(SEG_CLIENT, 8, 0) != seg_id(SEG_CLIENT, 9, 0)); /* two nodes */
+	CHECK(seg_id(SEG_CLIENT, 8, 0) != seg_id(SEG_CLIENT, 8, 1)); /* two instances */
+	CHECK(seg_id(SEG_CLIENT, 8, 1) != seg_id(SEG_CLIENT, 9, 0));
+	CHECK(seg_id(SEG_CLIENT, 8, 0) != seg_id(SEG_DONOR, 8, 0)); /* a host that is both */
 	printf("ok: ntbid\n");
 	return 0;
 }

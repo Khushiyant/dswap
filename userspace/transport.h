@@ -24,8 +24,19 @@
 
 struct transport {
 	const char *name;
-	/* donor is transport-specific (NTB: node ID). Exits on error. */
+	/*
+	 * donor is transport-specific (NTB: NODE[:INST]). Exits on error. A
+	 * process may hold several connections, to different donors; NTB
+	 * refuses a second one to the same instance.
+	 */
 	void *(*open)(const char *donor, unsigned pages);
+	/*
+	 * Closes c, even if its donor is lost: it releases what it can, warns
+	 * of what fails and returns, rather than exit. It does not wait for
+	 * other threads: every other call on c must have returned and none may
+	 * start (NTB unmaps the donor's memory and frees c). A plugin that drops
+	 * a dead donor stops routing to it first.
+	 */
 	void (*close)(void *c);
 	/*
 	 * Fetches k <= MAX_BATCH pages, returned as k consecutive pages valid
@@ -46,10 +57,10 @@ struct transport {
 	int (*serve)(const char *client, unsigned pages, unsigned timeout_s);
 	/*
 	 * Opens another connection to a donor, or returns NULL on any failure
-	 * without exiting. NULL pointer: this transport cannot (NTB: a lost
-	 * side is never reopened). Callable while the client runs, from a
-	 * plugin's thread. Never close the result of a donor that may be live:
-	 * a tcp donor takes EOF as a clean quit.
+	 * without exiting. NULL pointer: this transport cannot (rdma). Callable
+	 * while the client runs, from a plugin's thread. Never close the result
+	 * of a donor that may be live: a tcp or NTB donor takes that as a clean
+	 * quit.
 	 */
 	void *(*try_open)(const char *donor, unsigned pages);
 };

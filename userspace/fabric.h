@@ -28,7 +28,7 @@
 
 #define ADAPTER       0
 /* Bumped when the layout of either segment changes. */
-#define FABRIC_ABI    2
+#define FABRIC_ABI    3
 /* One forwarded store: the low len bytes of value go to byte off of page. */
 struct log_ent {
 	uint32_t seq; /* index + 1, to catch a broken ordering */
@@ -79,7 +79,7 @@ struct ctrl {
 	char padabi[56];
 	volatile uint64_t nslots; /* donor: client's fetch_slots, before a request */
 	char padns[56];
-	volatile uint64_t quit;  /* donor: client is done */
+	volatile uint64_t quit;  /* donor: the client's token once it is done */
 	char pad1[56];
 	volatile uint64_t ready; /* client: donor has mapped it */
 	char pad3[56];
@@ -93,10 +93,16 @@ struct ctrl {
 	char pad7[56];
 	struct ctrl_slot slot[FETCH_SLOTS_MAX];
 	struct ctrl_word done[FETCH_SLOTS_MAX]; /* client: last served seq */
+	/*
+	 * Last, so that every field above keeps its ABI 2 offset and a peer of
+	 * the other ABI is found by abi, which stays first.
+	 */
+	volatile uint64_t token; /* client: names this connection attempt, see quit */
+	char padtok[56];
 };
 _Static_assert(sizeof(struct ctrl_slot) == 128, "a slot is two cache lines");
 _Static_assert(sizeof(struct ctrl_word) == 64, "a word is one cache line");
-_Static_assert(sizeof(struct ctrl) == 2048, "the on-wire layout of FABRIC_ABI 2");
+_Static_assert(sizeof(struct ctrl) == 2112, "the on-wire layout of FABRIC_ABI 3");
 
 extern __thread sci_error_t sci_err;
 
@@ -118,7 +124,13 @@ extern __thread sci_error_t sci_err;
 			     sci_err);                                   \
 	} while (0)
 
-/* The client's connection. */
+/*
+ * One client connection to one donor instance. A process may hold several,
+ * to different donors or instances; each has its own segments, maps, DMA
+ * queue, sequences, fetch slots, dead flag and donor interrupt. The segment
+ * IDs (ntbid.h) name the donor's node and instance, so two connections never
+ * collide, and a second one to the same donor instance is refused.
+ */
 struct fabric {
 	sci_desc_t sd;
 	sci_local_segment_t lseg;
@@ -131,17 +143,29 @@ struct fabric {
 	struct ctrl *rctrl, *lctrl;
 	sci_remote_interrupt_t intr; /* the donor's, triggered to wake it */
 	unsigned npages;
-	/* Each word is a cache line of its own (aligned in struct ctrl_word). */
+	unsigned node, inst; /* the donor */
+	uint64_t token; /* ctrl.token, which the donor's quit must match */
+	int sisci; /* holds a reference on the process's SISCI */
+	int lavail; /* the landing segment is available: a donor may be serving us */
+	struct fabric *stuck_next; /* on the list of connections that could not be removed */
+	/*
+	 * Each word below is a cache line of its own (aligned in struct
+	 * ctrl_word), so a thread's write never disturbs another's read of
+	 * the pointers above or of a neighbouring word.
+	 */
 	struct ctrl_word push_seq[FETCH_SLOTS_MAX]; /* v: last seq, per slot */
 	struct ctrl_word dead;   /* v: the donor was lost, fail every fetch */
 	struct ctrl_word trig;   /* v: a thread is triggering the donor */
 	struct ctrl_word dma;    /* v: the DMA queue is in use */
-	unsigned triggers, retriggers;
-	uint64_t log_head; /* entries appended; written under the swap lock */
-	uint64_t log_full_waits;
+	struct {
+		unsigned triggers, retriggers; /* any thread, atomically */
+	} wake __attribute__((aligned(64)));
+	struct {
+		uint64_t head; /* entries appended; written under the swap lock */
+		uint64_t full_waits;
+	} log __attribute__((aligned(64)));
 };
 
-extern struct fabric fab;
 extern int fetch_dma; /* fetch with the DMA engine, not the donor CPU */
 extern unsigned bg_pages; /* spare pages after the data, in both segments */
 
@@ -155,14 +179,14 @@ static inline size_t loff(unsigned slot)
 	return (size_t)PAGE * (slot + 1);
 }
 
-static inline volatile uint8_t *rpage(uint64_t pg)
+static inline volatile uint8_t *rpage(const struct fabric *f, uint64_t pg)
 {
-	return fab.rmem + roff(pg);
+	return f->rmem + roff(pg);
 }
 
-static inline volatile uint8_t *landing(unsigned slot)
+static inline volatile uint8_t *landing(const struct fabric *f, unsigned slot)
 {
-	return fab.land + (size_t)PAGE * slot;
+	return f->land + (size_t)PAGE * slot;
 }
 
 int run_donor(unsigned client_node, unsigned inst, unsigned pages,
@@ -178,23 +202,49 @@ void connect_retry(sci_desc_t sd, sci_remote_segment_t *seg, unsigned node,
 		   unsigned id);
 unsigned local_node(void);
 
-void fabric_open(unsigned donor_node, unsigned inst, unsigned pages);
-void fabric_close(void);
+/*
+ * Connects to a donor; exits on any failure. It waits 30 s for the donor to
+ * appear, and the time to fill pages at 256 MiB/s, which a donor does first.
+ */
+struct fabric *fabric_open(unsigned donor_node, unsigned inst, unsigned pages);
+/*
+ * Like fabric_open, but never exits: after a warning it returns NULL, having
+ * released everything it made. It waits wait_ns in all (0: a default of 5 s
+ * plus the fill time), and then up to 1 s more for a landing segment its
+ * donor still holds. If that donor does not let go, the connection is kept
+ * on a list and its landing segment stays registered, so opens of the
+ * instance fail and say why; every open retries the removal, and the
+ * instance is usable again once the donor has let go. Callable while the
+ * client runs.
+ */
+struct fabric *fabric_try_open(unsigned donor_node, unsigned inst, unsigned pages,
+			       uint64_t wait_ns);
+/*
+ * Disconnects and frees f, even if the donor is lost or an error occurs on
+ * the way; never exits. Returns the number of errors, each warned about,
+ * which a lost donor makes likely and the caller may ignore. No other call
+ * on f may be running or start: the donor's memory is unmapped and f freed,
+ * so a thread still in push_pages or a put would fault. The caller stops
+ * routing to f first.
+ */
+int fabric_close(struct fabric *f);
 
 /* These and push_pages return 0, or -1 if the donor is lost. */
-int dma_start(sci_dma_queue_t q, uint64_t pg, unsigned slot, unsigned flags);
+int dma_start(const struct fabric *f, sci_dma_queue_t q, uint64_t pg, unsigned slot,
+	      unsigned flags);
 int dma_poll(sci_dma_queue_t q);
-int dma_vec(sci_dma_queue_t q, unsigned first_slot, const uint32_t *pg,
-	    unsigned k, unsigned flags);
+int dma_vec(const struct fabric *f, sci_dma_queue_t q, unsigned first_slot,
+	    const uint32_t *pg, unsigned k, unsigned flags);
 /*
  * Asks the donor to push pg[0..k) into the slot's landing pages, from page
  * slot * MAX_BATCH; the caller owns the slot. -1 on an error or no answer in
  * lost_ms.
  */
-int push_pages(unsigned slot, const uint32_t *pg, unsigned k);
+int push_pages(struct fabric *f, unsigned slot, const uint32_t *pg, unsigned k);
 /* 1 appended, 0 declined (the donor sleeps), -1 lost */
-int log_append(uint32_t page, unsigned off, unsigned len, uint64_t value);
-int log_sync(uint64_t upto);
-void pio_flush(uint64_t pg);
+int log_append(struct fabric *f, uint32_t page, unsigned off, unsigned len,
+	       uint64_t value);
+int log_sync(struct fabric *f, uint64_t upto);
+void pio_flush(const struct fabric *f, uint64_t pg);
 
 #endif

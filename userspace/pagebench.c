@@ -27,6 +27,7 @@ static uint8_t *dram; /* local copy of every page, for local-memcpy */
 static int show_cdf;
 
 /* Created here, as only these methods use them. */
+static struct fabric *fab; /* the default connection */
 static sci_dma_queue_t dq_wait, bgq, mq[MAX_BATCH];
 
 /* Sleep until the transfer completes; q is never polled. */
@@ -52,7 +53,7 @@ static const volatile uint8_t *local_memcpy(const uint32_t *pg, unsigned k)
 static const volatile uint8_t *pio_read(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++)
-		memcpy(buf + PAGE * j, (const void *)rpage(pg[j]), PAGE);
+		memcpy(buf + PAGE * j, (const void *)rpage(fab, pg[j]), PAGE);
 	return buf;
 }
 
@@ -60,7 +61,7 @@ static const volatile uint8_t *pio_read(const uint32_t *pg, unsigned k)
 static const volatile uint8_t *pio_read_nt(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++) {
-		__m256i *s = (__m256i *)rpage(pg[j]), *d = (__m256i *)(buf + PAGE * j);
+		__m256i *s = (__m256i *)rpage(fab, pg[j]), *d = (__m256i *)(buf + PAGE * j);
 
 		for (unsigned i = 0; i < PAGE / 32; i += 4) {
 			__m256i v0 = _mm256_stream_load_si256(s + i);
@@ -80,7 +81,7 @@ static const volatile uint8_t *pio_read_nt(const uint32_t *pg, unsigned k)
 static const volatile uint8_t *sci_read(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++)
-		SCI(SCIMemCpy(fab.seq, buf + PAGE * j, fab.rmap, roff(pg[j]), PAGE,
+		SCI(SCIMemCpy(fab->seq, buf + PAGE * j, fab->rmap, roff(pg[j]), PAGE,
 			      SCI_FLAG_BLOCK_READ, &sci_err));
 	return buf;
 }
@@ -88,47 +89,47 @@ static const volatile uint8_t *sci_read(const uint32_t *pg, unsigned k)
 static const volatile uint8_t *dma_pull(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++) {
-		LOST(dma_start(fab.dq, pg[j], j, SCI_FLAG_DMA_READ));
-		LOST(dma_poll(fab.dq));
+		LOST(dma_start(fab, fab->dq, pg[j], j, SCI_FLAG_DMA_READ));
+		LOST(dma_poll(fab->dq));
 	}
-	return fab.land;
+	return fab->land;
 }
 
 static const volatile uint8_t *dma_pull_wait(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++) {
-		LOST(dma_start(dq_wait, pg[j], j, SCI_FLAG_DMA_READ));
+		LOST(dma_start(fab, dq_wait, pg[j], j, SCI_FLAG_DMA_READ));
 		dma_wait(dq_wait);
 	}
-	return fab.land;
+	return fab->land;
 }
 
 static const volatile uint8_t *dma_pull_vec(const uint32_t *pg, unsigned k)
 {
-	LOST(dma_vec(fab.dq, 0, pg, k, SCI_FLAG_DMA_READ));
-	return fab.land;
+	LOST(dma_vec(fab, fab->dq, 0, pg, k, SCI_FLAG_DMA_READ));
+	return fab->land;
 }
 
 /* One transfer per page, each on its own queue, all in flight at once. */
 static const volatile uint8_t *dma_pull_multi(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++)
-		LOST(dma_start(mq[j], pg[j], j, SCI_FLAG_DMA_READ));
+		LOST(dma_start(fab, mq[j], pg[j], j, SCI_FLAG_DMA_READ));
 	for (unsigned j = 0; j < k; j++)
 		LOST(dma_poll(mq[j]));
-	return fab.land;
+	return fab->land;
 }
 
 static const volatile uint8_t *remote_push(const uint32_t *pg, unsigned k)
 {
-	LOST(push_pages(0, pg, k));
-	return fab.land;
+	LOST(push_pages(fab, 0, pg, k));
+	return fab->land;
 }
 
 static const volatile uint8_t *pio_write(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++)
-		memcpy((void *)rpage(pg[j]), (const void *)landing(j), PAGE);
+		memcpy((void *)rpage(fab, pg[j]), (const void *)landing(fab, j), PAGE);
 	_mm_sfence();
 	return NULL;
 }
@@ -136,29 +137,29 @@ static const volatile uint8_t *pio_write(const uint32_t *pg, unsigned k)
 static const volatile uint8_t *pio_write_rb(const uint32_t *pg, unsigned k)
 {
 	pio_write(pg, k);
-	pio_flush(pg[k - 1]);
+	pio_flush(fab, pg[k - 1]);
 	return NULL;
 }
 
 static const volatile uint8_t *dma_push(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++) {
-		LOST(dma_start(fab.dq, pg[j], j, 0));
-		LOST(dma_poll(fab.dq));
+		LOST(dma_start(fab, fab->dq, pg[j], j, 0));
+		LOST(dma_poll(fab->dq));
 	}
 	return NULL;
 }
 
 static const volatile uint8_t *dma_push_vec(const uint32_t *pg, unsigned k)
 {
-	LOST(dma_vec(fab.dq, 0, pg, k, 0));
+	LOST(dma_vec(fab, fab->dq, 0, pg, k, 0));
 	return NULL;
 }
 
 static const volatile uint8_t *dma_push_multi(const uint32_t *pg, unsigned k)
 {
 	for (unsigned j = 0; j < k; j++)
-		LOST(dma_start(mq[j], pg[j], j, 0));
+		LOST(dma_start(fab, mq[j], pg[j], j, 0));
 	for (unsigned j = 0; j < k; j++)
 		LOST(dma_poll(mq[j]));
 	return NULL;
@@ -198,14 +199,14 @@ static void *background(void *cpu)
 
 	pin(*(int *)cpu);
 	for (unsigned j = 0; j < BG_PAGES; j++)
-		pg[j] = fab.npages + j;
+		pg[j] = fab->npages + j;
 	while (!__atomic_load_n(&bg_stop, __ATOMIC_RELAXED)) {
 		if (bg_dma) {
-			LOST(dma_vec(bgq, LAND_PAGES, pg, BG_PAGES, 0));
+			LOST(dma_vec(fab, bgq, LAND_PAGES, pg, BG_PAGES, 0));
 		} else {
 			for (unsigned j = 0; j < BG_PAGES; j++)
-				memcpy((void *)rpage(pg[j]),
-				       (const void *)landing(LAND_PAGES + j), PAGE);
+				memcpy((void *)rpage(fab, pg[j]),
+				       (const void *)landing(fab, LAND_PAGES + j), PAGE);
 			_mm_sfence();
 		}
 		bg_bytes += BG_PAGES * PAGE;
@@ -237,7 +238,7 @@ static unsigned read_back(const uint32_t *perm, size_t written, uint64_t tag)
 {
 	unsigned bad = 0;
 
-	for (size_t i = 0; i < written && i < fab.npages; i++)
+	for (size_t i = 0; i < written && i < fab->npages; i++)
 		if (!verify(dma_pull(&perm[i], 1), perm[i], tag))
 			bad++;
 	return bad;
@@ -253,10 +254,10 @@ static int run(const struct method *m, uint64_t tag, const uint32_t *perm,
 
 	for (unsigned i = 0; i < WARMUP + n; i++) {
 		for (unsigned j = 0; j < k; j++)
-			pg[j] = perm[next++ % fab.npages];
+			pg[j] = perm[next++ % fab->npages];
 		if (m->write)
 			for (unsigned j = 0; j < k; j++)
-				fill(landing(j), pg[j], tag);
+				fill(landing(fab, j), pg[j], tag);
 		uint64_t t0 = now_ns();
 		const volatile uint8_t *dst = m->op(pg, k);
 		uint64_t t1 = now_ns();
@@ -298,11 +299,11 @@ static int client(unsigned donor_node, unsigned inst, unsigned pages, unsigned n
 	for (uint64_t pg = 0; pg < pages; pg++)
 		fill(dram + (size_t)PAGE * pg, pg, 0);
 
-	fabric_open(donor_node, inst, pages);
-	SCI(SCICreateDMAQueue(fab.sd, &dq_wait, ADAPTER, 1, 0, &sci_err));
-	SCI(SCICreateDMAQueue(fab.sd, &bgq, ADAPTER, BG_PAGES, 0, &sci_err));
+	fab = fabric_open(donor_node, inst, pages);
+	SCI(SCICreateDMAQueue(fab->sd, &dq_wait, ADAPTER, 1, 0, &sci_err));
+	SCI(SCICreateDMAQueue(fab->sd, &bgq, ADAPTER, BG_PAGES, 0, &sci_err));
 	for (unsigned j = 0; j < MAX_BATCH; j++)
-		SCI(SCICreateDMAQueue(fab.sd, &mq[j], ADAPTER, 1, 0, &sci_err));
+		SCI(SCICreateDMAQueue(fab->sd, &mq[j], ADAPTER, 1, 0, &sci_err));
 	if (bg) {
 		bg_dma = !strcmp(bg, "dma");
 		printf("# background: %s page-out of %u pages at a time on cpu %d\n",
@@ -336,7 +337,8 @@ static int client(unsigned donor_node, unsigned inst, unsigned pages, unsigned n
 	for (unsigned j = 0; j < MAX_BATCH; j++)
 		SCI(SCIRemoveDMAQueue(mq[j], 0, &sci_err));
 	SCI(SCIRemoveDMAQueue(dq_wait, 0, &sci_err));
-	fabric_close();
+	if (fabric_close(fab))
+		failed = 1;
 	free(buf);
 	free(dram);
 	free(perm);

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
  * tee: test plugin that wraps the transport. Calls go to the donor chosen by
- * -tcp or -rn; with TEE_DONOR=<transport>:<donor> (e.g. tcp:HOST:PORT) puts
- * also go to a second donor, which is never read.
+ * -tcp or -rn; with TEE_DONOR=<transport>:<donor> (e.g. tcp:HOST:PORT, or
+ * ntb:8:1 for a second instance on node 8) puts also go to a second donor.
+ * That donor is never read, unless TEE_READ=second sends the fetches to it
+ * instead, which -verify then checks against the puts. TEE_TRY=1 opens the
+ * second donor with try_open and carries on without it if that fails.
  */
 #include <string.h>
 
@@ -13,6 +16,8 @@ struct tee {
 };
 
 static const struct transport *inner, *second;
+static int read_second; /* fetch from the second donor */
+static int try_second; /* open it with try_open */
 static volatile uint64_t nput;
 static char second_donor[256];
 
@@ -23,8 +28,15 @@ static void *tee_open(const char *donor, unsigned pages)
 	if (!c)
 		err(1, "calloc");
 	c->a = inner->open(donor, pages);
-	if (second)
-		c->b = second->open(second_donor, pages);
+	if (second) {
+		/* TEE_TRY: a second donor that cannot be reached is dropped. */
+		c->b = try_second ? second->try_open(second_donor, pages) :
+				    second->open(second_donor, pages);
+		if (!c->b) {
+			warnx("tee: no second donor, continuing with one");
+			second = NULL;
+		}
+	}
 	return c;
 }
 
@@ -40,7 +52,9 @@ static void tee_close(void *conn)
 
 static const uint8_t *tee_fetch(void *conn, unsigned slot, const uint32_t *pg, unsigned k)
 {
-	return inner->fetch(((struct tee *)conn)->a, slot, pg, k);
+	struct tee *c = conn;
+
+	return read_second ? second->fetch(c->b, slot, pg, k) : inner->fetch(c->a, slot, pg, k);
 }
 
 static int tee_put(void *conn, uint32_t pg, const uint8_t *src)
@@ -114,6 +128,10 @@ int dswap_plugin_init(const struct dswap_host *host, struct dswap_hooks *hooks)
 		strcpy(second_donor, colon + 1);
 		/* A forwarded store would reach only one donor. */
 		hooks->no_forward = 1;
+		read_second = (s = getenv("TEE_READ")) && !strcmp(s, "second");
+		try_second = getenv("TEE_TRY") && second->try_open;
+		if (read_second && try_second)
+			return 1; /* it could be dropped, leaving nothing to read */
 	}
 	hooks->wrap = wrap;
 	hooks->metrics = metrics;

@@ -1,5 +1,6 @@
 userspace/pagebench
 userspace/uswap
+userspace/ntbprobe
 userspace/apps
 userspace/*-asan
 userspace/libuswap.so

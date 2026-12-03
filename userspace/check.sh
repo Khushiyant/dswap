@@ -142,6 +142,22 @@ export TEE_DONOR
 client "uswap -sigbus -plugin xor -plugin tee, two donors -verify" sigbus \
 	-sigbus -writes 100 -plugin "$PLUGIN" -plugin "$TEE"
 
+# Fetching from the first donor, with every put also on the second.
+donor2_up 4096
+TEE_DONOR=tcp:127.0.0.1:$port2
+client "uswap -sigbus -plugin tee, fetch from the first donor -verify" sigbus \
+	-sigbus -store -writes 100 -plugin "$TEE"
+
+# The same, fetching from the second donor: -verify checks that it holds
+# every page the client put.
+donor2_up 4096
+TEE_DONOR=tcp:127.0.0.1:$port2
+TEE_READ=second
+export TEE_READ
+client "uswap -sigbus -plugin tee, fetch from the second donor -verify" sigbus \
+	-sigbus -store -writes 100 -plugin "$TEE"
+unset TEE_READ
+
 # A donor that stops answering is lost after about -lost-ms: exit 1, no hang.
 donor_up 4096
 $USWAP -client -tcp 127.0.0.1:$port -pages 4096 -resident 1024 $sigbus \
