@@ -84,7 +84,7 @@ static void test_lanes(void)
 /* A writer and a reader through a small ring: wrap, flow control, order. */
 struct pair {
 	struct ring r;
-	uint64_t total, tail, acked;
+	uint64_t total, tail, acked, first, applied; /* seqs first..total; applied: how many */
 	uint8_t *region;
 	int failed;
 };
@@ -94,7 +94,7 @@ static void *writer(void *arg)
 	struct pair *p = arg;
 	uint8_t page[PAGE];
 
-	for (uint64_t seq = 1; seq <= p->total; seq++) {
+	for (uint64_t seq = p->first; seq <= p->total; seq++) {
 		while (!ring_room(&p->r, seq, __atomic_load_n(&p->acked, __ATOMIC_ACQUIRE)))
 			_mm_pause();
 		make_page(page, seq);
@@ -107,7 +107,7 @@ static void *writer(void *arg)
 static void *reader(void *arg)
 {
 	struct pair *p = arg;
-	uint64_t next = 1;
+	uint64_t next = p->first;
 
 	while (next <= p->total) {
 		int n = ring_consume(&p->r, &next, UINT64_MAX, 1 + next % 8, 1, p->region, PAGES);
@@ -116,6 +116,7 @@ static void *reader(void *arg)
 			p->failed = n;
 			return NULL;
 		}
+		p->applied += n;
 		if (n)
 			__atomic_store_n(&p->acked, next - 1, __ATOMIC_RELEASE);
 		else
@@ -124,29 +125,49 @@ static void *reader(void *arg)
 	return NULL;
 }
 
-static void test_threads(unsigned n, uint64_t total)
+/*
+ * The ring is already in use: slots 1..first-1 were put and are still there,
+ * and the reader starts at first (which may be past n, so every slot holds an
+ * older lap), the writer carrying on from first. The reader applies exactly
+ * first..total, and pages last put before first stay untouched.
+ */
+static void test_threads_from(unsigned n, uint64_t total, uint64_t first)
 {
-	struct pair p = { mk(n), total, 0, 0, calloc(PAGES, PAGE), 0 };
+	struct pair p = { mk(n), total, first - 1, first - 1, first, 0, calloc(PAGES, PAGE), 0 };
+	uint8_t page[PAGE];
 	pthread_t w, r;
 
 	CHECK(p.region);
+	for (uint64_t seq = 1; seq < first; seq++) {
+		make_page(page, seq);
+		ring_put(&p.r, seq, RING_PUT, RING_DST_ALL, page_of(seq), page, 0);
+	}
 	pthread_create(&r, NULL, reader, &p);
 	pthread_create(&w, NULL, writer, &p);
 	pthread_join(w, NULL);
 	pthread_join(r, NULL);
 	CHECK(!p.failed);
-	CHECK(p.acked == total);
-	/* Each page holds the last write to it. */
+	CHECK(p.acked == total && p.applied == total - first + 1);
+	/* Each page holds the last write to it from first on, else it was never written. */
 	for (unsigned pg = 0; pg < PAGES; pg++) {
 		uint64_t last = 0;
 
-		for (uint64_t s = 1; s <= total; s++)
+		for (uint64_t s = first; s <= total; s++)
 			if (page_of(s) == pg)
 				last = s;
-		CHECK(!last || page_is(p.region + (size_t)pg * PAGE, last));
+		if (last)
+			CHECK(page_is(p.region + (size_t)pg * PAGE, last));
+		else
+			for (unsigned i = 0; i < PAGE; i++)
+				CHECK(!p.region[(size_t)pg * PAGE + i]);
 	}
 	free(p.region);
 	free(p.r.slot);
+}
+
+static void test_threads(unsigned n, uint64_t total)
+{
+	test_threads_from(n, total, 1);
 }
 
 /* The reader polls slots as the writer publishes them: a seen seq has its data. */
@@ -293,6 +314,8 @@ int main(void)
 	test_lanes();
 	test_threads(64, 100000);
 	test_threads(256, 50000);
+	test_threads_from(64, 100000, 41);  /* first <= n */
+	test_threads_from(64, 100000, 64 * 5 + 7); /* first > n, older laps in every slot */
 	test_seq_last();
 	test_overrun();
 	test_dst();

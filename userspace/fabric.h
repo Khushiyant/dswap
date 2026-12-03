@@ -204,6 +204,9 @@ struct ring_source {
 	int (*donor_attach)(sci_desc_t sd, volatile uint8_t *seg, unsigned client, unsigned inst,
 			    struct ring_map *m);
 	void (*donor_detach)(struct ring_map *m); /* may be NULL */
+	/* Donor: the first seq to apply, asked once the client has named its fetch slots, so
+	 * whatever client_attach wrote into the segment has landed. NULL: 1. 0: give up. */
+	uint64_t (*donor_first)(struct ring_map *m, volatile uint8_t *seg);
 	/*
 	 * Client: the ring f writes, once f's donor is ready (f->rctrl and f->rmem are mapped;
 	 * f->lctrl->ring_slots is the donor's slot count). The core then makes f's ring_tx over

@@ -326,8 +326,8 @@ static unsigned serve_one(struct donor *d, volatile uint8_t *cmem, unsigned s, u
 }
 
 /* The client is done once its quit is this connection's token, not a stale one. */
-static unsigned serve_pushes(struct donor *d, volatile uint8_t *cmem, unsigned timeout_s,
-			     sci_local_interrupt_t intr, uint64_t token)
+static unsigned serve_pushes(struct donor *d, struct ring_map *rm, volatile uint8_t *cmem,
+			     unsigned timeout_s, sci_local_interrupt_t intr, uint64_t token)
 {
 	struct ctrl *mine = d->mine, *theirs = d->theirs;
 	uint64_t deadline = now_ns() + timeout_s * NSEC_PER_SEC;
@@ -343,6 +343,9 @@ static unsigned serve_pushes(struct donor *d, volatile uint8_t *cmem, unsigned t
 	}
 	if (ns > FETCH_SLOTS_MAX)
 		errx(1, "client wants %u fetch slots, at most %d", ns, FETCH_SLOTS_MAX);
+	/* Nothing has been applied or published yet, so rnext may start anywhere. */
+	if (d->ring.slot && ring_src->donor_first && !(d->rnext = ring_src->donor_first(rm, d->mem)))
+		errx(1, "the %s ring gave no first seq", ring_src->name);
 
 	while (mine->quit != token) {
 		int served = 0;
@@ -466,7 +469,7 @@ int run_donor(unsigned client_node, unsigned inst, unsigned pages,
 	       client_node, inst, ring_mode ? " (ring, private region)" : "");
 	fflush(stdout);
 
-	pushed = serve_pushes(&d, cmem, timeout_s, intr, token);
+	pushed = serve_pushes(&d, &rm, cmem, timeout_s, intr, token);
 
 	/* Like a segment, busy until the client disconnects. */
 	for (uint64_t t = now_ns(); SCIRemoveInterrupt(intr, 0, &sci_err), sci_err == SCI_ERR_BUSY;) {
