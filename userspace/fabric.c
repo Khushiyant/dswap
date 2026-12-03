@@ -123,7 +123,7 @@ static unsigned ring_apply(struct donor *d, uint64_t upto, unsigned burst)
 		     "the client wrote over a slot not yet applied" :
 		     "a slot that cannot be applied", (unsigned long long)d->rnext);
 	if (n) {
-		d->theirs->ring_done.v = d->rnext - 1;
+		__atomic_store_n(&d->theirs->ring_done.v, d->rnext - 1, __ATOMIC_RELEASE);
 		_mm_sfence();
 	}
 	return n;
@@ -1339,6 +1339,10 @@ static int ntb_flush(void *c)
 
 static int ntb_forward(void *c, uint32_t pg, unsigned off, unsigned len, uint64_t value)
 {
+	struct fabric *f = c;
+
+	if (f->tx)
+		errx(1, "-ring cannot forward stores: the donor's pages are not in a segment the log could address");
 	return log_append(c, pg, off, len, value);
 }
 
