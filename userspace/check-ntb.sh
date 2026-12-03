@@ -10,12 +10,15 @@
 #   SSH_OPTS    extra ssh options, e.g. -o ControlMaster=auto -o ControlPath=...%n
 #   PAGES       donor size in pages (default 16384, 64 MiB; two donors must
 #               fit the host's segment pool)
+#   BIG_PAGES   pages of the ring donor larger than the segment pool (default
+#               65536, 256 MiB, which the pool of the testbed does not hold)
 #
 # Stops at the first failure and prints its output.
 set -uo pipefail
 
 : "${CLIENT:?} ${CLIENT_NODE:?} ${DONOR:?} ${DONOR_NODE:?}"
-REMOTE_DIR=${REMOTE_DIR:-dswap-userspace} PAGES=${PAGES:-16384}
+REMOTE_DIR=${REMOTE_DIR:-dswap-userspace} PAGES=${PAGES:-16384} BIG_PAGES=${BIG_PAGES:-65536}
+RING= # -ring while the ring cases run: every donor and client then takes it
 OUT='$HOME/'$REMOTE_DIR/.check-ntb
 tmp=$(mktemp -d)
 trap 'kill_all; rm -rf "$tmp"' EXIT
@@ -67,8 +70,10 @@ waitfor() {
 	[ $n -gt 0 ]
 }
 
+# Each donor on a CPU of its own: a ring donor never idles for long, and two
+# spinning on one CPU starve each other.
 donor() { # NAME INST [PAGES]: a donor for instance INST of the client's node
-	start "$DONOR" "$1" "./uswap -donor -rn $CLIENT_NODE:$2 -pages ${3:-$PAGES} -t 60"
+	start "$DONOR" "$1" "./uswap -donor -rn $CLIENT_NODE:$2 -pages ${3:-$PAGES} -t 60 -cpu $((2 + $2)) $RING"
 }
 D="$DONOR_NODE"
 probe() { # NAME SCENARIO: ntbprobe against instance 0
@@ -147,7 +152,7 @@ tee_client() {
 	local n=$1 env=$2
 	shift 2
 	start "$CLIENT" "$n" "env TEE_DONOR=ntb:$D:1 $env timeout 120 ./uswap -client -rn $D:0 -pages $PAGES -resident 4096 \
--sigbus -cpu 1 -verify -store -writes 50 -plugin \$HOME/$REMOTE_DIR/plugins/tee.so $*"
+-sigbus -cpu 1 -verify -store -writes 50 -plugin \$HOME/$REMOTE_DIR/plugins/tee.so $RING $*"
 }
 
 # 4. Two donors at once, fetching from each.
@@ -182,19 +187,29 @@ kill_donor() {
 	killmine "$DONOR" KILL "d$2"
 }
 
-# 6. A replica that dies is not read, so the client does not see it: it
-# finishes, and closing the lost connection warns and returns.
-donor d0 0
-donor d1 1
-sleep 1
-tee_client c "" -ops 6000000 -lost-ms 500
-kill_donor 12 1
-finish "$CLIENT" c 120
-[ "$rc" = 0 ] || fail "replica killed: rc $rc"
-grep -q "^# push $D:1:" "$tmp/c" || fail "replica killed: the client did not close it"
-donor_ok d0 "replica killed"
-echo "ok: a replica killed under tee does not stop the client (rc 0), which still closes it"
-grep "^uswap: ntb $D:1" "$tmp/c" | head -3
+# 6. A replica that dies is only written to, never read, and is found out all
+# the same: its next put or flush fails, and the client exits 1, donor lost.
+# Before ABI 4's segment events and the dead check in put, the client finished
+# as if nothing had happened. The segment event reaches it at once; a donor that
+# stopped serving with its segment in place is found by the timeout, which
+# -lost-ms bounds, so the run is long enough for either.
+replica_killed() {
+	donor d0 0
+	donor d1 1
+	sleep 1
+	tee_client c "" -ops 100000000 -lost-ms 3000
+	kill_donor 12 1
+	finish "$CLIENT" c 90
+	[ "$rc" = 1 ] && grep -q "donor lost" "$tmp/c" || fail "$1: replica killed: rc $rc"
+	how=timeout
+	grep -q "ntb $D:1: segment event" "$tmp/c" && how="segment event"
+	kill_all
+	finish "$DONOR" d0 70
+	finish "$DONOR" d1 70
+	echo "ok: $1: a replica killed under tee is found by its next put (rc 1, donor lost), by $how"
+	grep "^uswap: ntb $D:1" "$tmp/c" | head -3
+}
+replica_killed direct
 
 # 7. A donor that dies while it is read is lost: exit 1 within lost-ms.
 for victim in 0 1; do
@@ -210,4 +225,82 @@ for victim in 0 1; do
 	finish "$DONOR" d1 70
 	echo "ok: the read donor ($victim) killed: the client exits 1, donor lost"
 done
+
+# Ring mode: the donor keeps its pages in private memory and takes puts through
+# a ring. Every donor and client below takes -ring.
+RING=-ring
+
+# ring_ok NAME DESC: the client ended 0 with no bad pages, and its donor clean.
+ring_ok() {
+	[ "$rc" = 0 ] && awk '$1 == "mode" { for (i = 1; i <= NF; i++) if ($i == "bad") b = i; getline; exit $b != 0 }' "$tmp/$1" ||
+		fail "$2: rc $rc or bad pages"
+}
+
+# 8. One ring donor, -verify, across threads and readahead.
+for cfg in "1 1" "3 8" "1 8" "3 1"; do
+	set -- $cfg
+	donor d0 0
+	sleep 1
+	start "$CLIENT" c "timeout 120 ./uswap -client -rn $D:0 -pages $PAGES -resident 4096 -sigbus -cpu 1 -verify \
+-threads $1 -ahead $2 -ops 1000000 -ring"
+	finish "$CLIENT" c 120
+	ring_ok c "ring, threads $1 ahead $2"
+	grep -q "^# ring $D:0: [1-9]" "$tmp/c" || fail "ring, threads $1 ahead $2: no puts went through the ring"
+	donor_ok d0 "ring, threads $1 ahead $2"
+	echo "ok: a ring donor, -verify, threads $1 ahead $2"
+done
+
+# 9. A private region larger than the segment pool.
+donor d0 0 $BIG_PAGES
+sleep 1
+start "$CLIENT" c "timeout 180 ./uswap -client -rn $D:0 -pages $BIG_PAGES -resident 8192 -sigbus -cpu 1 -verify \
+-threads 2 -ops 1000000 -ring"
+finish "$CLIENT" c 180
+ring_ok c "a ring donor of $BIG_PAGES pages"
+donor_ok d0 "a ring donor of $BIG_PAGES pages"
+echo "ok: a ring donor of $BIG_PAGES pages ($((BIG_PAGES / 256)) MiB), more than the segment pool, -verify"
+
+# 10. The two modes are refused against each other, whichever way round.
+donor d0 0
+sleep 1
+start "$CLIENT" c "timeout 60 ./uswap -client -rn $D:0 -pages $PAGES -ops 1000"
+finish "$CLIENT" c 90
+[ "$rc" = 1 ] && grep -q "different -pages, or runs with -ring" "$tmp/c" || fail "direct client, ring donor: rc $rc"
+kill_all
+finish "$DONOR" d0 70
+RING=
+donor d0 0
+RING=-ring
+sleep 1
+start "$CLIENT" c "timeout 60 ./uswap -client -rn $D:0 -pages $PAGES -ops 1000 -ring"
+finish "$CLIENT" c 90
+[ "$rc" = 1 ] && grep -q "different -pages, or runs without -ring" "$tmp/c" || fail "ring client, direct donor: rc $rc"
+kill_all
+finish "$DONOR" d0 70
+echo "ok: a ring client and a direct donor, and the reverse, are refused"
+
+# 11. -ring with -forward or -fetch dma is refused before anything connects.
+for bad in "-forward" "-fetch dma"; do
+	start "$CLIENT" c "./uswap -client -rn $D:0 -pages $PAGES -sigbus -ring $bad"
+	finish "$CLIENT" c 20
+	[ "$rc" = 1 ] && grep -q "ring cannot" "$tmp/c" || fail "-ring $bad: rc $rc"
+done
+echo "ok: -ring with -forward or -fetch dma is refused"
+
+# 12. A ring replica that dies, only written to, and the read donor that dies.
+replica_killed ring
+for victim in 0 1; do
+	donor d0 0
+	donor d1 1
+	sleep 1
+	tee_client c "$([ $victim = 1 ] && echo TEE_READ=second)" -ops 100000000 -lost-ms 500
+	kill_donor 12 $victim
+	finish "$CLIENT" c 90
+	[ "$rc" = 1 ] && grep -q "donor lost" "$tmp/c" || fail "ring donor $victim killed: rc $rc"
+	kill_all
+	finish "$DONOR" d0 70
+	finish "$DONOR" d1 70
+	echo "ok: ring: the read donor ($victim) killed: the client exits 1, donor lost"
+done
+RING=
 echo "all NTB checks passed"
