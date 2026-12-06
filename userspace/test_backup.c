@@ -134,6 +134,19 @@ int main(void)
 	assert((got = bk->fetch(c, 0, pg, 1)) && !memcmp(got, p, PAGE)); /* now from disk */
 	bk->close(c);
 
+	/* A page put twice: the disk holds the second version. */
+	fresh();
+	c = bk->open("x", PAGES);
+	page(p, 4);
+	assert(!bk->put(c, 6, p));
+	page(p, 5);
+	assert(!bk->put(c, 6, p));
+	fail_fetch = 1;
+	pg[0] = 6;
+	assert((got = bk->fetch(c, 0, pg, 1)) && !memcmp(got, p, PAGE));
+	assert(lines() == 1);
+	bk->close(c);
+
 	/* The donor fails at fetch: k pages come from disk. */
 	fresh();
 	c = bk->open("x", PAGES);

@@ -20,6 +20,7 @@ struct backup {
 	uint8_t *have; /* 1: the page was put, so the file holds it */
 	int dead; /* the donor side is lost; never cleared */
 	int disk_bad; /* the file failed; never cleared */
+	uint64_t nread; /* pages served from the file */
 };
 
 static const struct transport *inner;
@@ -56,6 +57,7 @@ static void backup_close(void *conn)
 {
 	struct backup *c = conn;
 
+	fprintf(stderr, "uswap: backup: %llu pages read from %s\n", (unsigned long long)c->nread, dir);
 	inner->close(c->in);
 	file.close(c->fc);
 	free(c->have);
@@ -65,6 +67,7 @@ static void backup_close(void *conn)
 static const uint8_t *backup_fetch(void *conn, unsigned slot, const uint32_t *pg, unsigned k)
 {
 	struct backup *c = conn;
+	const uint8_t *got;
 
 	if (!LOAD(c->dead)) {
 		const uint8_t *land = inner->fetch(c->in, slot, pg, k);
@@ -78,7 +81,10 @@ static const uint8_t *backup_fetch(void *conn, unsigned slot, const uint32_t *pg
 	for (unsigned i = 0; i < k; i++)
 		if (!LOAD(c->have[pg[i]]))
 			return NULL;
-	return file.fetch(c->fc, slot, pg, k);
+	got = file.fetch(c->fc, slot, pg, k);
+	if (got)
+		__atomic_add_fetch(&c->nread, k, __ATOMIC_RELAXED);
+	return got;
 }
 
 static int backup_put(void *conn, uint32_t pg, const uint8_t *src)

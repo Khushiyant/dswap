@@ -541,6 +541,8 @@ int main(int argc, char **argv)
 		errx(1, "-ring cannot fetch with dma: the donor's pages are in private memory, which the NTB cannot read");
 	if (backup_dir && role != CLIENT)
 		errx(1, "-backup needs -client");
+	if (backup_dir && forward)
+		warnx("-backup: write forwarding is off");
 	if (role == DONOR && !tr->serve)
 		errx(1, "-file has no donor");
 	if (stats_dir && role == DONOR)

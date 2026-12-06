@@ -898,8 +898,12 @@ __attribute__((constructor)) static void uswap_init(void)
 			swap_plugin(p);
 		free(list);
 	}
-	if ((s = getenv("USWAP_BACKUP")))
+	/* A forked child shares the backup file's descriptor and would corrupt the copy; preload has no fork handling. */
+	if ((s = getenv("USWAP_BACKUP"))) {
+		if (forward && getenv("USWAP_FORWARD"))
+			warnx("USWAP_BACKUP: write forwarding is off");
 		swap_backup(s); /* after the plugins: outermost */
+	}
 	tr_conn = tr->open(node, npages);
 	swap_forward(forward);
 	swap_start(cpu + 1, cpu - 1);

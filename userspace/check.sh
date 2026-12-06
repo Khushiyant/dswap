@@ -211,20 +211,25 @@ survive() {
 	$USWAP -client $dtr $chost:$port -pages 4096 -resident 1024 $cpus -ops 600000 \
 		-verify -backup "$bk" "$@" >"$tmp/out" 2>&1 &
 	cpid=$!
-	sleep 1
+	sleep 0.5
 	kill -0 $cpid 2>/dev/null || fail "$name: the client ended before the donor was signalled"
 	kill -$sig $victim
 	wait $cpid
 	rc=$?
 	[ $rc -eq 0 ] || fail "$name: client exit $rc"
 	[ "$(grep -c 'continuing from' "$tmp/out")" = 1 ] || fail "$name: not exactly one 'continuing from' line"
-	awk '$1 == "mode" { for (i = 1; i <= NF; i++) if ($i == "bad") b = i; getline; exit $b != 0 }' "$tmp/out" ||
-		fail "$name: bad pages"
+	# bad covers the end state too: the final compare of the whole region
+	# against the shadow (uswap.c, workload) is what sees a stale page under
+	# -threads, where the per-fault check is only the page tag.
+	awk '$1 == "mode" { seen = 1; for (i = 1; i <= NF; i++) if ($i == "bad") b = i; getline; bad = $b != 0; exit }
+	     END { exit !seen || bad }' "$tmp/out" || fail "$name: bad pages, or no result line"
+	nread=$(sed -n 's/^uswap: backup: \([0-9]*\) pages read from.*/\1/p' "$tmp/out")
+	[ "${nread:-0}" -gt 1000 ] || fail "$name: only ${nread:-0} pages read from the file"
 	kill -CONT $victim 2>/dev/null
 	kill $dpid $dpid2 2>/dev/null
 	wait $dpid $dpid2 2>/dev/null
 	dpid= dpid2=
-	echo "ok: $name"
+	echo "ok: $name ($nread pages read from the file)"
 }
 
 donor_up 4096
@@ -273,7 +278,9 @@ dpid=
 got=$(awk '$1 == "kv" {print $8}' "$tmp/out")
 [ -n "$want" ] && [ "$got" = "$want" ] || fail "libuswap backup kv: checksum $got, plain $want"
 [ "$(grep -c 'continuing from' "$tmp/out")" = 1 ] || fail "libuswap backup kv: not exactly one 'continuing from' line"
-echo "ok: backup: libuswap kv, donor killed, checksum equal to the plain run"
+nread=$(sed -n 's/^uswap: backup: \([0-9]*\) pages read from.*/\1/p' "$tmp/out")
+[ "${nread:-0}" -gt 1000 ] || fail "libuswap backup kv: only ${nread:-0} pages read from the file"
+echo "ok: backup: libuswap kv, donor killed, checksum equal to the plain run ($nread pages read from the file)"
 
 # Refused before any connect: tmpfs (it is RAM), and a file over ulimit -f.
 if [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ]; then

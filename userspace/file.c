@@ -23,12 +23,12 @@ struct file {
 
 /* Network and RAM-backed filesystems: the copy must be on a local disk. */
 static const struct {
-	unsigned long magic;
+	uint32_t magic;
 	const char *name;
 } refused[] = {
 	{ 0x6969, "nfs" }, { 0x517B, "smb" }, { 0xFF534D42, "cifs" }, { 0xFE534D42, "smb2" },
 	{ 0x00C36400, "ceph" }, { 0x01021997, "9p" }, { 0x19830326, "beegfs" },
-	{ 0x0BD00BD0, "lustre" }, { 0x01021994, "tmpfs" }, { 0x858458F6, "ramfs" },
+	{ 0x0BD00BD0, "lustre" }, { 0x65735546, "fuse" }, { 0x01021994, "tmpfs" }, { 0x858458F6, "ramfs" },
 };
 
 static int pio(int fd, uint8_t *p, size_t n, off_t off, long op)
@@ -60,7 +60,8 @@ static void *file_open(const char *dir, unsigned pages)
 	if (c->fd < 0 && (errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL)) {
 		char path[4096];
 
-		snprintf(path, sizeof(path), "%s/.uswap-XXXXXX", dir);
+		if (snprintf(path, sizeof(path), "%s/.uswap-XXXXXX", dir) >= (int)sizeof(path))
+			errx(1, "file %s: path too long", dir);
 		c->fd = mkostemp(path, O_CLOEXEC);
 		if (c->fd >= 0)
 			unlink(path);
@@ -70,7 +71,7 @@ static void *file_open(const char *dir, unsigned pages)
 	if (fstatfs(c->fd, &fs))
 		err(1, "file %s: statfs", dir);
 	for (unsigned i = 0; i < sizeof(refused) / sizeof(*refused); i++)
-		if ((unsigned long)fs.f_type == refused[i].magic)
+		if ((uint32_t)fs.f_type == refused[i].magic)
 			errx(1, "file %s: %s is not a local disk", dir, refused[i].name);
 	uint64_t total = (uint64_t)fs.f_blocks * fs.f_bsize, avail = (uint64_t)fs.f_bavail * fs.f_bsize;
 
