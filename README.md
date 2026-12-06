@@ -70,6 +70,12 @@ If the donor stops answering for `USWAP_LOST_MS` (default 1000), the program
 exits with `uswap: donor lost` rather than hang or use a page it never got
 back.
 
+With `USWAP_BACKUP=DIR` (`-backup DIR` for `uswap -client`) every evicted page
+is also written to an unnamed file in DIR, and a lost donor no longer ends the
+program: it prints `continuing from DIR` and fetches from the file. DIR must be
+on a local disk with room for the whole region and 10% to spare; network
+filesystems, FUSE and tmpfs are refused. Write forwarding is off with a backup.
+
 `-ring` on the donor and on the client (`USWAP_RING=1`; NTB only) keeps the
 donor's pages in ordinary memory, so a donor can exceed the host's SISCI segment
 pool. The client then puts each evicted page to a ring that the donor copies out
@@ -103,6 +109,7 @@ script.
 | `USWAP_THREADS` | 1 | threads that may make guarded system calls at once |
 | `USWAP_FETCH_SLOTS` | CPUs, at most 8 | faults fetched at once (SIGBUS mode only; 1 with a handler thread) |
 | `USWAP_LOST_MS` | 1000 | silence after which the donor counts as lost |
+| `USWAP_BACKUP` | | directory for a disk copy of evicted pages, used if the donor is lost |
 | `USWAP_MIN` | 1 MiB | smallest `malloc` placed in the region |
 | `USWAP_MMAP_MIN` | 64 KiB | smallest anonymous `mmap` placed in the region |
 | `USWAP_IO_CHUNK` | 64 | pages per piece of a guarded system call |
