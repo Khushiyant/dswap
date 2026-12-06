@@ -211,8 +211,14 @@ survive() {
 	$USWAP -client $dtr $chost:$port -pages 4096 -resident 1024 $cpus -ops 600000 \
 		-verify -backup "$bk" "$@" >"$tmp/out" 2>&1 &
 	cpid=$!
-	sleep 0.5
-	kill -0 $cpid 2>/dev/null || fail "$name: the client ended before the donor was signalled"
+	# Every page must have a disk copy first: the benchmark starts with all
+	# pages on the donor, and a page never put has nothing to fall back on.
+	for i in $(seq 300); do
+		grep -q "backup: every page written once" "$tmp/out" && break
+		kill -0 $cpid 2>/dev/null || break
+		sleep 0.1
+	done
+	kill -0 $cpid 2>/dev/null || fail "$name: the client ended before every page was written once"
 	kill -$sig $victim
 	wait $cpid
 	rc=$?

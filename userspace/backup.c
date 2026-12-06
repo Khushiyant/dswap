@@ -21,6 +21,7 @@ struct backup {
 	int dead; /* the donor side is lost; never cleared */
 	int disk_bad; /* the file failed; never cleared */
 	uint64_t nread; /* pages served from the file */
+	unsigned pages, nhave; /* pages in all, and with have set */
 };
 
 static const struct transport *inner;
@@ -48,6 +49,7 @@ static void *backup_open(const char *donor, unsigned pages)
 
 	if (!c || !(c->have = calloc(pages, 1)))
 		err(1, "calloc");
+	c->pages = pages;
 	c->fc = file.open(dir, pages); /* the cheap refusals first */
 	c->in = inner->open(donor, pages);
 	return c;
@@ -79,8 +81,17 @@ static const uint8_t *backup_fetch(void *conn, unsigned slot, const uint32_t *pg
 	if (LOAD(c->disk_bad))
 		return NULL;
 	for (unsigned i = 0; i < k; i++)
-		if (!LOAD(c->have[pg[i]]))
+		if (!LOAD(c->have[pg[i]])) {
+			char num[12], *p = num + sizeof(num) - 1;
+			uint32_t n = pg[i];
+
+			*p = 0;
+			do
+				*--p = '0' + n % 10;
+			while (n /= 10);
+			say("uswap: backup: page ", p, " was never put: no copy on disk", "");
 			return NULL;
+		}
 	got = file.fetch(c->fc, slot, pg, k);
 	if (got)
 		__atomic_add_fetch(&c->nread, k, __ATOMIC_RELAXED);
@@ -92,9 +103,12 @@ static int backup_put(void *conn, uint32_t pg, const uint8_t *src)
 	struct backup *c = conn;
 
 	if (!LOAD(c->disk_bad)) {
-		if (!file.put(c->fc, pg, src))
-			__atomic_store_n(&c->have[pg], 1, __ATOMIC_RELEASE);
-		else if (!__atomic_exchange_n(&c->disk_bad, 1, __ATOMIC_ACQ_REL))
+		if (!file.put(c->fc, pg, src)) {
+			/* Once every page has a copy, kill tests may begin. */
+			if (!__atomic_exchange_n(&c->have[pg], 1, __ATOMIC_ACQ_REL) &&
+			    __atomic_add_fetch(&c->nhave, 1, __ATOMIC_RELAXED) == c->pages)
+				say("uswap: backup: every page written once", "", "", "");
+		} else if (!__atomic_exchange_n(&c->disk_bad, 1, __ATOMIC_ACQ_REL))
 			say("uswap: backup write failed: the donor is no longer backed up", "", "", "");
 	}
 	if (!LOAD(c->dead) && inner->put(c->in, pg, src))
