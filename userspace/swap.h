@@ -80,6 +80,12 @@ void swap_stop(void);
  */
 #define MAX_PLUGINS 4
 void swap_plugin(const char *path);
+/*
+ * Writes every put also to an unnamed file in dir, and carries on from it if
+ * the donor is lost. Call it after every swap_plugin, so that it wraps what
+ * they produced, and before tr->open.
+ */
+void swap_backup(const char *dir);
 
 /*
  * Write forwarding (needs sigbus): a whitelisted store (see emul.h) to a

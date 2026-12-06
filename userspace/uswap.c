@@ -327,11 +327,11 @@ static void usage(void)
 		"usage: uswap -donor -rn NODE[:INST] | -tcp [:]PORT | -rdma [ADDR:]PORT [-pages N] [-t SECONDS] [-idle US]\n"
 		"             [-bw MBIT] (TCP donor only: limit to MBIT Mbit/s, 0 = none; NTB ignores it)\n"
 		"             [-ring] (NTB: keep the pages in private memory and take puts through a ring; the client needs -ring too)\n"
-		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT | -rdma HOST:PORT [-pages N] [-resident N] [-fetch push|dma]\n"
+		"       uswap -client -rn NODE[:INST] | -tcp HOST:PORT | -rdma HOST:PORT | -file DIR [-pages N] [-resident N] [-fetch push|dma]\n"
 		"             [-ahead N] [-reserve N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
 		"             [-sigbus] [-forward] [-store] [-threads N] [-ring] (NTB; not with -forward or -fetch dma)\n"
 		"             [-slots N] [-idle US] [-cdf] [-plugin PATH]...\n"
-		"             [-lost-ms MS] [-policy ghost|fifo] [-stats DIR] [-stats-sec N]\n"
+		"             [-lost-ms MS] [-backup DIR] [-policy ghost|fifo] [-stats DIR] [-stats-sec N]\n"
 		"       uswap -local [-pages N] [-ops N] [-writes PERCENT] [-seq] [-verify] [-cpu CPU]\n"
 		"             [-threads N] [-cdf] [-stats DIR] [-stats-sec N]\n");
 	exit(2);
@@ -344,6 +344,8 @@ int main(int argc, char **argv)
 		{ "client",   no_argument,       NULL, 'C' },
 		{ "local",    no_argument,       NULL, 'L' },
 		{ "rn",       required_argument, NULL, 'r' },
+		{ "file",     required_argument, NULL, 'E' },
+		{ "backup",   required_argument, NULL, 'K' },
 		{ "tcp",      required_argument, NULL, 'N' },
 		{ "rdma",     required_argument, NULL, 'A' },
 		{ "pages",    required_argument, NULL, 'p' },
@@ -374,7 +376,7 @@ int main(int argc, char **argv)
 		{ 0 }
 	};
 	enum { NONE, DONOR, CLIENT, LOCAL } role = NONE;
-	const char *node = NULL, *plugin[MAX_PLUGINS], *stats_dir = NULL;
+	const char *node = NULL, *plugin[MAX_PLUGINS], *stats_dir = NULL, *backup_dir = NULL;
 	unsigned nplugin = 0;
 	unsigned ops = 1000000, writes = 30, timeout_s = DONOR_TIMEOUT, stats_sec = 10;
 	int slots_set = 0, forward = 0, seq = 0, check = 0, cpu = 2;
@@ -422,6 +424,13 @@ int main(int argc, char **argv)
 		case 'N':
 			node = optarg;
 			tr = &tcp;
+			break;
+		case 'E':
+			node = optarg;
+			tr = &file;
+			break;
+		case 'K':
+			backup_dir = optarg;
 			break;
 		case 'A':
 #ifndef HAVE_RDMA
@@ -530,6 +539,10 @@ int main(int argc, char **argv)
 		errx(1, "-ring cannot forward stores: the donor's pages are not in a segment the log could address");
 	if (ring_mode && fetch_dma)
 		errx(1, "-ring cannot fetch with dma: the donor's pages are in private memory, which the NTB cannot read");
+	if (backup_dir && role != CLIENT)
+		errx(1, "-backup needs -client");
+	if (role == DONOR && !tr->serve)
+		errx(1, "-file has no donor");
 	if (stats_dir && role == DONOR)
 		errx(1, "-stats needs -client or -local");
 	if (slots_set && !sigbus)
@@ -604,6 +617,8 @@ int main(int argc, char **argv)
 
 	for (unsigned i = 0; i < nplugin; i++)
 		swap_plugin(plugin[i]);
+	if (backup_dir)
+		swap_backup(backup_dir); /* outermost */
 	if (stats_dir)
 		prom_start(stats_dir, stats_sec, tname);
 	tr_conn = tr->open(node, npages);

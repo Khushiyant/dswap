@@ -198,6 +198,93 @@ if [ "$ncpu" -ge 4 ]; then
 	echo "ok: donor killed under 3 threads, client exit after $ms ms"
 fi
 
+# With -backup a donor that is killed or stopped is not the end: the client
+# carries on from the file, exit 0, no bad pages, one "continuing from" line.
+# The file must be on a local disk, so not under /tmp when that is tmpfs.
+bk=${BACKUP_DIR:-$PWD}
+
+# survive NAME SIGNAL CPUS ARGS...: a client of the donor on $port with -backup;
+# a second after the start the donor $victim gets SIGNAL.
+survive() {
+	name=$1 sig=$2 cpus=$3
+	shift 3
+	$USWAP -client $dtr $chost:$port -pages 4096 -resident 1024 $cpus -ops 600000 \
+		-verify -backup "$bk" "$@" >"$tmp/out" 2>&1 &
+	cpid=$!
+	sleep 1
+	kill -0 $cpid 2>/dev/null || fail "$name: the client ended before the donor was signalled"
+	kill -$sig $victim
+	wait $cpid
+	rc=$?
+	[ $rc -eq 0 ] || fail "$name: client exit $rc"
+	[ "$(grep -c 'continuing from' "$tmp/out")" = 1 ] || fail "$name: not exactly one 'continuing from' line"
+	awk '$1 == "mode" { for (i = 1; i <= NF; i++) if ($i == "bad") b = i; getline; exit $b != 0 }' "$tmp/out" ||
+		fail "$name: bad pages"
+	kill -CONT $victim 2>/dev/null
+	kill $dpid $dpid2 2>/dev/null
+	wait $dpid $dpid2 2>/dev/null
+	dpid= dpid2=
+	echo "ok: $name"
+}
+
+donor_up 4096
+victim=$dpid
+survive "backup: donor killed, -sigbus -verify" KILL "$sigbus" -sigbus -store -writes 50
+donor_up 4096
+victim=$dpid
+survive "backup: donor killed, handler thread -verify" KILL "$handler" -store -writes 50
+if [ "$ncpu" -ge 4 ]; then
+	donor_up 4096
+	victim=$dpid
+	survive "backup: donor killed, -threads 3" KILL "$sigbus" -sigbus -threads 3 -ahead 8 -store -writes 50
+fi
+donor_up 4096
+victim=$dpid
+survive "backup: donor killed, -seq -ahead 16" KILL "$handler" -seq -ahead 16 -store -writes 50
+donor_up 4096
+victim=$dpid
+survive "backup: donor SIGSTOPped, -lost-ms 200" STOP "$sigbus" -sigbus -lost-ms 200 -store -writes 50
+donor_up 4096
+victim=$dpid
+survive "backup: donor killed, -plugin xor" KILL "$sigbus" -sigbus -plugin "$PLUGIN" -store -writes 50
+
+# tee keeps a second donor; either one failing takes the client to the file.
+donor2_up 4096
+victim=$dpid2
+donor_up 4096
+TEE_DONOR=tcp:127.0.0.1:$port2
+export TEE_DONOR
+survive "backup: tee, the second donor killed" KILL "$sigbus" -sigbus -plugin "$TEE" -store -writes 50
+
+# libuswap: a donor killed under kv gives the plain run's checksum.
+./apps kv -mb 16 -ops 20000000 -check >"$tmp/out" 2>&1 || fail "libuswap backup kv: plain run"
+want=$(awk '$1 == "kv" {print $8}' "$tmp/out")
+donor_up $PAGES
+env LD_PRELOAD=$PWD/libuswap.so USWAP_DONOR=127.0.0.1:$port USWAP_PAGES=$PAGES \
+	USWAP_RESIDENT=$RES USWAP_THREADS=2 USWAP_BACKUP="$bk" \
+	./apps kv -mb 16 -ops 20000000 -check >"$tmp/out" 2>&1 &
+cpid=$!
+sleep 1
+kill -0 $cpid 2>/dev/null || fail "libuswap backup kv: ended before the kill"
+kill -KILL $dpid
+wait $cpid || fail "libuswap backup kv: exit $?"
+wait $dpid 2>/dev/null
+dpid=
+got=$(awk '$1 == "kv" {print $8}' "$tmp/out")
+[ -n "$want" ] && [ "$got" = "$want" ] || fail "libuswap backup kv: checksum $got, plain $want"
+[ "$(grep -c 'continuing from' "$tmp/out")" = 1 ] || fail "libuswap backup kv: not exactly one 'continuing from' line"
+echo "ok: backup: libuswap kv, donor killed, checksum equal to the plain run"
+
+# Refused before any connect: tmpfs (it is RAM), and a file over ulimit -f.
+if [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ]; then
+	$USWAP -client -tcp 127.0.0.1:1 -pages 4096 -backup /dev/shm >"$tmp/out" 2>&1 && fail "backup on tmpfs was accepted"
+	grep -q "tmpfs is not a local disk" "$tmp/out" || fail "backup on tmpfs: wrong message"
+	echo "ok: backup on tmpfs is refused"
+fi
+(ulimit -f 1000 && $USWAP -client -tcp 127.0.0.1:1 -pages 4096 -backup "$bk" >"$tmp/out" 2>&1) && fail "backup over ulimit -f was accepted"
+grep -q "over ulimit -f" "$tmp/out" || fail "backup over ulimit -f: wrong message"
+echo "ok: backup over ulimit -f is refused"
+
 # RDMA: only where an adapter exists and uswap was built with it (make passes
 # RDMA=1 then). Loopback through the HCA, with -verify, then a killed donor.
 rdma_addr() {

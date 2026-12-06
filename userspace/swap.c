@@ -728,6 +728,13 @@ void swap_plugin(const char *path)
 		tr = h.wrap(tr);
 }
 
+void swap_backup(const char *dir)
+{
+	/* A forwarded store would change the donor's copy and not the file's. */
+	hooks.no_forward = 1;
+	tr = backup_wrap(tr, dir);
+}
+
 size_t swap_metrics(char *buf, size_t size, int pid)
 {
 	size_t n = 0;

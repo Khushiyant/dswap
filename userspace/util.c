@@ -25,6 +25,8 @@ const struct transport *transport_find(const char *name)
 	if (!strcmp(name, rdma.name))
 		return &rdma;
 #endif
+	if (!strcmp(name, file.name))
+		return &file;
 	return strcmp(name, tcp.name) ? NULL : &tcp;
 }
 

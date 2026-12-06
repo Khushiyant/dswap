@@ -898,6 +898,8 @@ __attribute__((constructor)) static void uswap_init(void)
 			swap_plugin(p);
 		free(list);
 	}
+	if ((s = getenv("USWAP_BACKUP")))
+		swap_backup(s); /* after the plugins: outermost */
 	tr_conn = tr->open(node, npages);
 	swap_forward(forward);
 	swap_start(cpu + 1, cpu - 1);

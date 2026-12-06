@@ -68,6 +68,9 @@ struct transport {
 extern const struct transport *tr; /* set before swap_start */
 extern void *tr_conn; /* what tr->open returned */
 extern const struct transport ntb, tcp, rdma; /* ntb needs SISCI, rdma needs RDMA */
+extern const struct transport file; /* donor is a directory; no donor to serve */
+/* A transport that also writes every put to a file in dir and, once the donor is lost, serves from it. */
+const struct transport *backup_wrap(const struct transport *inner, const char *dir);
 /* A donor silent this long is lost. Set before tr->open. */
 extern unsigned lost_ms;
 /*

@@ -10,3 +10,4 @@ userspace/uswap-donor@.service
 userspace/results/
 userspace/test_ntbid
 userspace/*-tsan
+userspace/test_backup
