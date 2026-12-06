@@ -2,7 +2,8 @@
 /*
  * hog MB [loop]: fill MB megabytes with a page-and-word pattern, verify it
  * in order, verify 20000 random words, then touch /tmp/ready and wait for
- * SIGUSR1 and verify once more. With "loop" it verifies forever instead.
+ * SIGUSR1 and verify once more. With "loop" it verifies forever instead,
+ * until SIGUSR1 (then it exits 0 after a clean pass).
  * Run under a memory limit so the pages go through swap.
  */
 #include <fcntl.h>
@@ -30,6 +31,20 @@ static void bad(size_t p, size_t w, uint64_t got)
 	printf("HOG MISMATCH page %zu word %zu: %llx != %llx\n", p, w,
 	       (unsigned long long)got, (unsigned long long)val(p, w));
 	exit(2);
+}
+
+/* the loop's completed passes, for the shell: /tmp/passes, rewritten each pass */
+static void note_pass(unsigned long n)
+{
+	char b[16];
+	int fd = open("/tmp/passes", O_CREAT | O_WRONLY, 0600);
+
+	if (fd < 0)
+		return;
+	snprintf(b, sizeof(b), "%10lu\n", n);
+	if (pwrite(fd, b, 11, 0) < 0)
+		perror("passes");
+	close(fd);
 }
 
 static void verify_all(void)
@@ -77,8 +92,16 @@ int main(int argc, char **argv)
 		close(open("/tmp/loop", O_CREAT | O_WRONLY, 0600));
 		printf("HOG LOOP\n");
 		fflush(stdout);
-		for (;;)
+		/* SIGUSR1 ends the loop after a clean pass: the md cases use it */
+		for (unsigned long n = 1;; n++) {
 			verify_all();
+			note_pass(n);
+			sigpending(&set);
+			if (sigismember(&set, SIGUSR1)) {
+				printf("HOG DONE OK\n");
+				return 0;
+			}
+		}
 	}
 	close(open("/tmp/ready", O_CREAT | O_WRONLY, 0600));
 	sigwait(&set, &sig);

@@ -159,7 +159,38 @@ without an I/O scheduler, which suits a fast transport.
 
 `kernel/test/run.sh` boots a stock Ubuntu kernel in QEMU, without root or
 KVM, and swaps a 48 MB process to a local donor; the `rdma-*` cases do the
-same over soft-RoCE.
+same over soft-RoCE. The `md-*` cases (`md-ok`, `md-kill`, `md-stop`) put md
+RAID1 over `/dev/dswap0` and a virtio disk, as below.
+
+### Backing the device with a local disk
+
+md RAID1 needs no module change. The disk is a write-mostly leg, which makes
+md read from the donor and only write to the disk, and the donor leg is
+failfast, so md marks it Faulty on its first error:
+
+    mdadm --create /dev/md0 --run --level=1 --raid-devices=2 --metadata=1.2 \
+        --assume-clean --bitmap=internal --bitmap-chunk=16384 --write-behind=4096 \
+        --failfast /dev/dswap0 --write-mostly /dev/DISK
+    echo -failfast > /sys/block/md0/md/dev-DISK/state
+    mkswap /dev/md0 && swapon /dev/md0
+
+mdadm's `--failfast` and `--write-mostly` stick to every device after them
+and `--nofailfast` is not valid in create mode, so the disk comes out failfast
+and the `echo` clears it. `--assume-clean` is safe here only because swap never
+reads a block it has not written.
+
+`run.sh md-ok md-kill md-stop` checks, in QEMU over the tcp transport:
+
+- `md-ok`: the hog verifies through md, md reads `dswap0` and (almost) not the
+  disk, swapoff reads everything back, and neither leg is Faulty.
+- `md-kill`, `md-stop`: the donor is killed or SIGSTOPped while `dswap0` is
+  in_sync. md marks it Faulty after the kill (0 s after a kill, 2 s after a
+  stop with `lost_ms=2000`, to 1 s), the hog completes two more verify passes
+  that start after the fault with swap-in served from the disk, and swapoff
+  works.
+
+A returned donor is not re-attached: the device stays dead until the module is
+reloaded and re-added, with a full rebuild from the disk (not tested).
 
 ## Security
 

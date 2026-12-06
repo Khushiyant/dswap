@@ -1,10 +1,11 @@
 #!/bin/busybox sh
 # SPDX-License-Identifier: GPL-2.0
 # Guest init. The cmdline carries dswap_port=N, dswap_queues=N and dswap_case=
-# ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race|rdma-sync.
+# ok|kill|rdma|rdma-ok|rdma-kill|rdma-timeout|rdma-remove|rdma-race|rdma-sync|
+# md-ok|md-kill|md-stop.
 /bin/busybox mkdir -p /proc /sys /dev /cg /tmp /bin /sbin
 /bin/busybox --install -s /bin
-export PATH=/bin:/sbin:/usr/bin
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
@@ -30,7 +31,9 @@ ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
 route add default gw 10.0.2.2
 sleep 1
 
-MOD="insmod /dswap.ko donor=10.0.2.2 port=$PORT pages=16384 lost_ms=5000"
+LOST=5000
+case $CASE in md-*) LOST=2000 ;; esac
+MOD="insmod /dswap.ko donor=10.0.2.2 port=$PORT pages=16384 lost_ms=$LOST"
 LOOP=
 SYNC=
 MOD2=
@@ -45,7 +48,7 @@ rdma*)
 	;;
 esac
 case $CASE in
-kill|rdma-kill|rdma-timeout|rdma-remove) LOOP=loop ;;
+kill|rdma-kill|rdma-timeout|rdma-remove|md-kill|md-stop) LOOP=loop ;;
 rdma-sync) SYNC=1 ;;
 esac
 
@@ -123,8 +126,37 @@ if [ "$CASE" = rdma-race ]; then
 fi
 dmesg | grep dswap
 echo "SCHEDULER $(cat /sys/block/dswap0/queue/scheduler)"
-mkswap /dev/dswap0 || fail mkswap
-swapon /dev/dswap0 || fail swapon
+SWAPDEV=/dev/dswap0
+case $CASE in
+md-*)
+	# md RAID1: dswap0 first and failfast, the disk a write-mostly leg
+	# with write-behind and an internal bitmap; assume-clean, as swap
+	# never reads what it has not written
+	mkdir -p /run/mdadm
+	for m in $(cat /md/mods); do insmod /md/$m.ko || fail "insmod $m"; done
+	[ -b /dev/vda ] || fail "no virtio disk"
+	mdadm --create /dev/md0 --run --level=1 --raid-devices=2 \
+		--metadata=1.2 --assume-clean --bitmap=internal \
+		--bitmap-chunk=16384 --write-behind=4096 \
+		--failfast /dev/dswap0 --write-mostly /dev/vda || fail "mdadm --create"
+	# the flags are sticky per device in mdadm: the disk came out failfast
+	echo "MD vda state as created: $(cat /sys/block/md0/md/dev-vda/state)"
+	echo -failfast > /sys/block/md0/md/dev-vda/state || fail "-failfast"
+	cat /proc/mdstat
+	mdadm --detail /dev/md0
+	mdadm --examine-bitmap /dev/vda
+	echo "MD ARRAY SIZE $(cat /sys/block/md0/size) sectors"
+	for f in /sys/block/md0/md/dev-*/state; do echo "MD $f: $(cat $f)"; done
+	grep -q resync /proc/mdstat && fail "md is resyncing"
+	echo "MD vda state now: $(cat /sys/block/md0/md/dev-vda/state)"
+	case $(cat /sys/block/md0/md/dev-vda/state) in
+	*failfast*) fail "the disk leg is still failfast" ;;
+	esac
+	SWAPDEV=/dev/md0
+	;;
+esac
+mkswap $SWAPDEV || fail mkswap
+swapon $SWAPDEV || fail swapon
 mount -t cgroup2 none /cg || fail cgroup2
 echo +memory > /cg/cgroup.subtree_control
 mkdir /cg/t
@@ -134,9 +166,85 @@ cat /proc/swaps
 vm() { awk -v k=$1 '$1 == k { print $2 }' /proc/vmstat; }
 RA0=$(vm swap_ra)
 IN0=$(vm pswpin)
+# sectors read so far from a block device
+rd() { awk '{ print $3 }' /sys/block/$1/stat; }
+D0=$(rd dswap0)
+V0=$(rd vda 2>/dev/null)
 echo "HOG START"
 sh -c 'echo $$ > /cg/t/cgroup.procs; exec /hog 48 '"$LOOP" &
 HOG=$!
+
+md_report() {
+	echo "MD STATE $(date +%s):"
+	cat /proc/mdstat
+	for f in /sys/block/md0/md/dev-*/state; do echo "MD $f: $(cat $f)"; done
+	for f in /sys/block/md0/md/dev-*/errors /sys/block/md0/md/dev-*/bad_blocks; do
+		echo "MD $f: $(cat $f)"
+	done
+	echo "MD backlog_used $(cat /sys/block/md0/md/bitmap/max_backlog_used)"
+	mdadm --detail /dev/md0
+	mdadm --examine-bitmap /dev/vda
+	dmesg | grep -E 'dswap|md0|md/raid1|md:'
+	grep -E 'pswp(in|out)|swap_ra' /proc/vmstat
+}
+
+case $CASE in
+md-kill|md-stop)
+	until [ -e /tmp/loop ]; do
+		kill -0 $HOG 2>/dev/null || fail "hog died early"
+		sleep 1
+	done
+	case $(cat /sys/block/md0/md/dev-dswap0/state) in
+	in_sync*) ;;
+	*) fail "dswap0 is not in_sync before the donor goes: $(cat /sys/block/md0/md/dev-dswap0/state)" ;;
+	esac
+	echo "MD LOOP at $(date +%s): the donor goes away now"
+	# the dswap leg must go Faulty on its own (run.sh checks that this is
+	# after the kill and prints the delay)
+	n=0
+	until grep -q faulty /sys/block/md0/md/dev-dswap0/state; do
+		kill -0 $HOG 2>/dev/null || fail "hog died before the leg failed"
+		sleep 1
+		n=$((n + 1))
+		[ $n -lt 90 ] || fail "dswap0 never went Faulty"
+	done
+	echo "MD FAULTY dswap0 at $(date +%s)"
+	md_report
+	# The hog must go on and verify with the donor gone. A pass in progress
+	# may have started before the fault, so wait for two more after it,
+	# and require the disk leg to have been read meanwhile.
+	P0=$(cat /tmp/passes 2>/dev/null); P0=${P0:-0}
+	IN_F=$(vm pswpin)
+	VF=$(rd vda)
+	DF=$(rd dswap0)
+	n=0
+	until [ "$(cat /tmp/passes 2>/dev/null || echo 0)" -ge $((P0 + 3)) ]; do
+		kill -0 $HOG 2>/dev/null || fail "hog died after the leg failed"
+		sleep 1
+		n=$((n + 1))
+		[ $n -lt 150 ] || fail "the hog did not finish 2 passes after the fault"
+	done
+	P1=$(cat /tmp/passes)
+	echo "MD PASSES after the fault: $P0 -> $P1 (2 started after it), pswpin $IN_F -> $(vm pswpin), vda sectors read $VF -> $(rd vda), dswap0 $DF -> $(rd dswap0)"
+	[ $(vm pswpin) -gt $IN_F ] || fail "no swap-in after the fault"
+	[ $(rd vda) -gt $VF ] || fail "the disk leg was not read after the fault"
+	kill -USR1 $HOG
+	wait $HOG
+	RC=$?
+	echo "HOG EXIT $RC"
+	[ $RC -eq 0 ] || fail "hog rc $RC"
+	md_report
+	echo "MD vda final state: $(cat /sys/block/md0/md/dev-vda/state)"
+	grep -q in_sync /sys/block/md0/md/dev-vda/state ||
+		fail "the disk leg is not in_sync"
+	echo max > /cg/t/memory.max
+	swapoff $SWAPDEV || fail swapoff
+	echo "SWAPOFF OK"
+	mdadm --stop /dev/md0 || fail "mdadm --stop"
+	rmmod dswap || fail "rmmod dswap"
+	done_with "PASS $CASE (hog rc $RC)"
+	;;
+esac
 
 case $CASE in
 kill|rdma-kill|rdma-timeout|rdma-remove)
@@ -234,13 +342,32 @@ if [ -n "$SYNC" ]; then
 		fail "scheduler is not none"
 fi
 # swapoff reads every page back; lift the limit so it can
+case $CASE in
+md-ok)
+	md_report
+	D1=$(rd dswap0); V1=$(rd vda)
+	echo "MD READS sectors: dswap0 $D0 -> $D1, vda $V0 -> $V1"
+	[ $D1 -gt $D0 ] || fail "md did not read from dswap0"
+	[ $((V1 - V0)) -lt $((D1 - D0)) ] || fail "md read the disk leg as much as dswap0"
+	;;
+esac
 echo max > /cg/t/memory.max
-swapoff /dev/dswap0 || fail swapoff
+swapoff $SWAPDEV || fail swapoff
 echo "SWAPOFF OK"
 kill -USR1 $HOG
 wait $HOG
 RC=$?
 [ $RC -eq 0 ] || fail "hog rc $RC"
+case $CASE in
+md-ok)
+	for f in /sys/block/md0/md/dev-*/state; do
+		case $(cat $f) in *faulty*) fail "$f is faulty" ;; esac
+	done
+	mdadm --stop /dev/md0 || fail "mdadm --stop"
+	rmmod dswap || fail rmmod
+	done_with "PASS $CASE"
+	;;
+esac
 case $CASE in
 rdma-*) rmmod dswap_rdma dswap || fail "rmmod dswap_rdma dswap" ;;
 *) rmmod dswap || fail rmmod ;;
